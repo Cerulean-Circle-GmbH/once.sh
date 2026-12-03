@@ -88,6 +88,32 @@ HIVEMIND_OOSH_AGENTS=(
 # Resolved at runtime by private.hiveMind.find.agents.dir (searches upward from OOSH_DIR)
 # Override via env or config: HIVEMIND_AGENTS_DIR=/path/to/.claude/agents
 
+# ── Input validators (hiveMind-owned) ─────────────────────────────────────────
+# The kernel this.is* validators were removed in the b745e766 de-bloat; like otmux and
+# claudeCode, hiveMind owns the checks it uses at its public ingress. Regexes unchanged
+# from the kernel; isSshHost from its original definition (317e0d7f, never present on
+# this lineage's kernel). Until these existed, every call returned 'command not found'
+# and the caller rejected ALL input — incl. the otmux-fired pane.moved / panes.swapped /
+# session.renamed observers, so the registry stopped following pane moves.
+private.hiveMind.isPaneTarget() { # <value> # true if session:window.pane or raw %N pane id
+  [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_.-]*:[0-9]+\.[0-9]+$ ]] || [[ "$1" =~ ^%[0-9]+$ ]]
+}
+private.hiveMind.isSessionName() { # <value> # true if a valid tmux session name (starts alnum/_, then [A-Za-z0-9_.-])
+  [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]
+}
+private.hiveMind.isRoleName() { # <value> # true if plausible agent role: letter first, [A-Za-z0-9._-], length 1..40
+  [[ "$1" =~ ^[A-Za-z][A-Za-z0-9._-]{0,39}$ ]]
+}
+private.hiveMind.isUuid() { # <value> # true if canonical 36-char lowercase UUID (Claude session id)
+  [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+private.hiveMind.isPipeSafe() { # <value> # true if no pipe and no newline (pipe-separated env rows)
+  [[ "$1" != *"|"* && "$1" != *$'\n'* ]]
+}
+private.hiveMind.isSshHost() { # <value> # true if a plausible SSH config alias, 1..64 of [A-Za-z0-9._-] (blocks shell metachars before ssh "$host")
+  [[ "$1" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+}
+
 # Agent role descriptions (used for system prompts)
 # Bash 3.2 compatible — uses function lookup instead of declare -A
 # Roles with SKILL.md files get auto-loaded from .claude/agents/<role>/SKILL.md
@@ -530,11 +556,8 @@ private.hiveMind.handler.agent.renamed.title() {
   return 0
 }
 
-private.hiveMind.handler.agent.renamed.role_env() {
-  local pane="$1" newName="$3"
-  [ -z "$pane" ] || [ -z "$newName" ] && return 0
-  private.hiveMind.pane.pushRoleEnv "$pane" "$newName"
-}
+# NO role_env handler on agent.renamed (oosh-po ruling 2026-10-28): a registry action must
+# never type keystrokes into a pane, whatever the trigger — see the panes.swapped note.
 
 # ── SC-C.4 agent.forked ─── args: <pane> <role> <parentUuid> <childUuid> ───
 # Fires after a successful claudeCode fork. Handlers update:
@@ -604,23 +627,14 @@ private.hiveMind.handler.panes.swapped.registry() {
   info.log "Panes swapped: $a ⇄ $b (roles: ${roleA:-∅}|${roleB:-∅} → ${roleB:-∅}|${roleA:-∅})"
 }
 
-private.hiveMind.handler.panes.swapped.role_env() {
-  local session="$1" a="$2" b="$3"
-  [ -z "$a" ] || [ -z "$b" ] && return 0
-  [[ "$a" != *:* ]] && [ -n "$session" ] && a="${session}:${a}"
-  [[ "$b" != *:* ]] && [ -n "$session" ] && b="${session}:${b}"
-  local reg="${HIVEMIND_REGISTRY:-${CONFIG_PATH:-$HOME/config}/hivemind.roles.env}"
-  [ -f "$reg" ] || return 0
-  # Read POST-swap roles (registry handler ran first per registration order)
-  local newA newB
-  newA=$(grep "^${a}|" "$reg" 2>/dev/null | head -1 | cut -d'|' -f2)
-  newB=$(grep "^${b}|" "$reg" 2>/dev/null | head -1 | cut -d'|' -f2)
-  [ -n "$newA" ] && private.hiveMind.pane.pushRoleEnv "$a" "$newA"
-  [ -n "$newB" ] && private.hiveMind.pane.pushRoleEnv "$b" "$newB"
-}
+# NO role_env handler on panes.swapped / pane.moved (oosh-po ruling 2026-10-28): a registry
+# OBSERVER must never type keystrokes into a pane as a side effect. The former role_env
+# handlers typed an `export HIVEMIND_ROLE=…` line into a destination shell (same hazard class
+# as text draining into a bash prompt); that helper was deleted. The env is no longer the
+# prefix source (Rule 3 reads the live title), so the observers only rewrite the registry.
 
 # ── SC-C.7 pane.moved ─── args: <fromPane> <toPane> ────────────────────────
-# Two handlers: rename registry key + push HIVEMIND_ROLE to destination shell.
+# One handler: rename the registry key (no keystrokes into any pane — see panes.swapped note).
 
 private.hiveMind.handler.pane.moved.registry() {
   local from="$1" to="$2"
@@ -634,17 +648,6 @@ private.hiveMind.handler.pane.moved.registry() {
   mv "${reg}.tmp" "$reg"
   private.hiveMind.registry.set "$to" "$role"
   info.log "Pane moved: $from → $to (role $role preserved)"
-}
-
-private.hiveMind.handler.pane.moved.role_env() {
-  local from="$1" to="$2"
-  [ -z "$to" ] && return 0
-  local reg="${HIVEMIND_REGISTRY:-${CONFIG_PATH:-$HOME/config}/hivemind.roles.env}"
-  [ -f "$reg" ] || return 0
-  # Read role from post-move location (registry handler ran first)
-  local role
-  role=$(grep "^${to}|" "$reg" 2>/dev/null | head -1 | cut -d'|' -f2)
-  [ -n "$role" ] && private.hiveMind.pane.pushRoleEnv "$to" "$role"
 }
 
 # ── SC-C.8 team.created ─── args: <session> <?description> ─────────────────
@@ -775,14 +778,11 @@ private.hiveMind.events.register "agent.killed"  "private.hiveMind.handler.agent
 # Order matters: registry mutates first, role_env reads post-mutation
 private.hiveMind.events.register "agent.renamed" "private.hiveMind.handler.agent.renamed.registry"
 private.hiveMind.events.register "agent.renamed" "private.hiveMind.handler.agent.renamed.title"
-private.hiveMind.events.register "agent.renamed" "private.hiveMind.handler.agent.renamed.role_env"
 private.hiveMind.events.register "agent.forked"  "private.hiveMind.handler.agent.forked.registry"
 private.hiveMind.events.register "agent.forked"  "private.hiveMind.handler.agent.forked.sessions"
 private.hiveMind.events.register "agent.forked"  "private.hiveMind.handler.agent.forked.forks"
 private.hiveMind.events.register "panes.shifted" "private.hiveMind.handler.panes.shifted.registry"
-# Order matters: registry mutates first, role_env reads post-mutation state
 private.hiveMind.events.register "panes.swapped" "private.hiveMind.handler.panes.swapped.registry"
-private.hiveMind.events.register "panes.swapped" "private.hiveMind.handler.panes.swapped.role_env"
 # SC-C.8/9/10 team lifecycle — closes V→C event-gap for team.register/remove/restore
 private.hiveMind.events.register "team.created"   "private.hiveMind.handler.team.created.teams"
 private.hiveMind.events.register "team.created"   "private.hiveMind.handler.team.created.tronMonitor"
@@ -794,7 +794,6 @@ private.hiveMind.events.register "team.destroyed" "private.hiveMind.handler.team
 private.hiveMind.events.register "team.restored"  "private.hiveMind.handler.team.restored.teams"
 private.hiveMind.events.register "team.restored"  "private.hiveMind.handler.team.restored.tronMonitor"
 private.hiveMind.events.register "pane.moved"    "private.hiveMind.handler.pane.moved.registry"
-private.hiveMind.events.register "pane.moved"    "private.hiveMind.handler.pane.moved.role_env"
 
 # ── Role Registry ─────────────────────────────────────────────────────────────
 # Write-through cache: pane target → role name.
@@ -1407,7 +1406,7 @@ hiveMind.team.host.set() # <session> <host> # set/update a team's host column (r
 {
   local session="$1" host="$2"
   [ -z "$session" ] || [ -z "$host" ] && { error.log "Usage: hiveMind team.host.set <session> <host>"; return 1; }
-  if ! this.isSessionName "$session"; then error.log "team.host.set: invalid session '$session'"; return 1; fi
+  if ! private.hiveMind.isSessionName "$session"; then error.log "team.host.set: invalid session '$session'"; return 1; fi
   local tf="${HIVEMIND_TEAMS:-${CONFIG_PATH:-$HOME/config}/hivemind.teams.env}"
   private.hiveMind.teams.ensure.dir
   local desc=""
@@ -1922,11 +1921,11 @@ hiveMind.agent.spawn() # <agentName> <?workdir:.> # spawn a new agent with pane
   # SC-E.2 P3 — (a) role regex, (b) pipe-safe. Existence (c) is N/A here:
   # spawn CREATES the agent, so absence is the precondition. Pane creation
   # happens downstream in pane.create which inherits the validated id.
-  if ! this.isRoleName "$agent_id"; then
+  if ! private.hiveMind.isRoleName "$agent_id"; then
     error.log "agent.spawn: invalid agent name '$agent_id' (must be [A-Za-z][A-Za-z0-9._-]{0,39})"
     return 1
   fi
-  if ! this.isPipeSafe "$agent_id"; then
+  if ! private.hiveMind.isPipeSafe "$agent_id"; then
     error.log "agent.spawn: agent name '$agent_id' contains '|' or newline — rejected"
     return 1
   fi
@@ -2045,7 +2044,47 @@ hiveMind.pane.focus() # <agentName> # focus on specific agent pane
   fi
 }
 
-hiveMind.resolve() # <agentName> <?session> # resolve agent name to pane target; searches all registered teams when no session given, disambiguates by caller session or errors on ambiguity
+private.hiveMind.resolve.liveMap() # <?session> # "pane|role" for every pane whose LIVE title is role@host (Rule 2, design 8ddcd6f65). ONE otmux load + ONE tmux list — parse = otmux's private.otmux.pane.role.parse (the one rule, no copy).
+{
+  local scope="-a"
+  [ -n "$1" ] && scope="-s -t $1"
+  (
+    source otmux >/dev/null 2>&1
+    type -t private.otmux.pane.role.parse >/dev/null 2>&1 || exit 0
+    local p t r
+    tmux list-panes $scope -F '#{session_name}:#{window_index}.#{pane_index}|#{pane_title}' 2>/dev/null \
+    | while IFS='|' read -r p t; do
+        r=$(private.otmux.pane.role.parse "$t")
+        [ -n "$r" ] && echo "${p}|${r}"
+      done
+  )
+}
+
+private.hiveMind.resolve.heal() # <pane> <role> # Rule 2 write-through: rewrite ONLY this pane's registry row when it drifted from the live title (event-free registry.set; other rows untouched)
+{
+  local pane="$1" role="$2" reg="$HIVEMIND_REGISTRY" cur=""
+  [ -z "$pane" ] || [ -z "$role" ] && return 0
+  [ -f "$reg" ] && cur=$(awk -F'|' -v p="$pane" '$1 == p { print $2; exit }' "$reg")
+  [ "$cur" = "$role" ] && return 0
+  private.hiveMind.registry.set "$pane" "$role" \
+    && info.log "resolve: registry row $pane healed '${cur:-<none>}' -> '$role' (live title)"
+  return 0
+}
+
+private.hiveMind.resolve.guard() # <candidatePanes> <liveMap> # Rule 2 fallback filter: keep a registry row only if its pane RUNS claude AND its live title names no other role. Prints survivors.
+{
+  local cands="$1" live="$2" claudePanes p titleRole
+  claudePanes=$(private.hiveMind.claude.processes 2>/dev/null | cut -d'|' -f3)
+  while IFS= read -r p; do
+    [ -z "$p" ] && continue
+    echo "$claudePanes" | grep -qxF "$p" || continue          # shell / no agent → never deliver by name
+    titleRole=$(printf '%s\n' "$live" | awk -F'|' -v p="$p" '$1 == p { print $2; exit }')
+    [ -n "$titleRole" ] && continue                             # title names a DIFFERENT role (live scan missed this name)
+    echo "$p"
+  done <<< "$cands"
+}
+
+hiveMind.resolve() # <agentName> <?session> # resolve agent name to pane target — LIVE pane title (role@host) first, registry only as a guarded fallback; rc 2 = REFUSED (only stale rows pointing at a shell / non-agent); disambiguates by caller session or errors on ambiguity
 {
   local name="$1"
   local explicitSession="$2"
@@ -2058,48 +2097,80 @@ hiveMind.resolve() # <agentName> <?session> # resolve agent name to pane target;
   local canonical
   canonical=$(private.hiveMind.resolve.alias "$name")
 
-  # Explicit session — search only there (with alias fallback), no cross-team search
+  # Rule 2 (design 8ddcd6f65): the LIVE pane title (role@host) is the truth — the
+  # registry goes stale whenever panes renumber outside otmux (10-28). One live map
+  # per call; the registry is only a GUARDED fallback (pane must run claude and its
+  # title must not name another role). Never deliver to a shell by name: when only
+  # stale rows remain → REFUSE with rc 2 (agent.send turns that into a loud refusal,
+  # nothing typed, nothing queued).
+  local live liveMatches
+  live=$(private.hiveMind.resolve.liveMap "$explicitSession")
+  liveMatches=$(printf '%s\n' "$live" | awk -F'|' -v n="$name" -v c="$canonical" \
+      '$2 == n || $2 == c { print $1 }' | sort -u)
+
+  # Explicit session — search only there (live title first, then guarded registry)
   if [ -n "$explicitSession" ]; then
     local match
+    match=$(echo "$liveMatches" | grep -v '^$' | head -1)
+    if [ -n "$match" ]; then
+      private.hiveMind.resolve.heal "$match" "$(printf '%s\n' "$live" | awk -F'|' -v p="$match" '$1 == p { print $2; exit }')"
+      debug.log "resolve: $name → $match via LIVE title in session $explicitSession"
+      echo "$match"
+      return 0
+    fi
     match=$(private.hiveMind.registry.find "$name" "$explicitSession")
     if [ -z "$match" ] && [ "$canonical" != "$name" ]; then
       match=$(private.hiveMind.registry.find "$canonical" "$explicitSession")
     fi
     if [ -n "$match" ]; then
-      debug.log "resolve: $name → $match via explicit session $explicitSession"
-      echo "$match"
-      return 0
+      if [ -n "$(private.hiveMind.resolve.guard "$match" "$live")" ]; then
+        debug.log "resolve: $name → $match via registry (guarded) in session $explicitSession"
+        echo "$match"
+        return 0
+      fi
+      error.log "resolve: REFUSING stale registry row $match for '$name' — pane is not a live '$name' agent (shell / other role)"
+      echo "resolve: REFUSING stale registry row $match for '$name' — no live agent there" >&2
+      return 2
     fi
     error.log "No agent matching '$name' in session '$explicitSession'"
     return 1
   fi
 
-  # No session — search the full fleet via the registry FILE (fast).
-  # HIVEMIND_REGISTRY is kept fresh by registry.refresh on every lifecycle
-  # edge (agent.rename/spawn/bootstrap/respawn/restart/team.restart), so a
-  # single grep across the whole file yields every pane→role mapping in the
-  # fleet. No per-session live.discover (which would be O(sessions × panes ×
-  # processes) and takes 45+ seconds across a multi-team setup). If the file
-  # is stale because refresh wasn't called recently, run `hiveMind registry.refresh`.
-  private.hiveMind.registry.migrate
-  local reg="$HIVEMIND_REGISTRY"
-  [ -f "$reg" ] || { error.log "No registry file: $reg"; return 1; }
+  local matches="" fromLive=0
+  if [ -n "$(echo "$liveMatches" | grep -v '^$')" ]; then
+    matches="$liveMatches"
+    fromLive=1
+  else
+    # Fallback — the registry FILE (fast, one grep), guarded.
+    private.hiveMind.registry.migrate
+    local reg="$HIVEMIND_REGISTRY"
+    [ -f "$reg" ] || { error.log "No agent matching '$name' (no live title, no registry file: $reg)"; return 1; }
 
-  # Grep all candidates (direct name + alias) — exact role match in column 2
-  local candidates
-  candidates=$(awk -F'|' -v n="$name" -v c="$canonical" \
-      '$2 == n || (c != n && $2 == c) { print $1 }' "$reg")
+    # Grep all candidates (direct name + alias) — exact role match in column 2
+    local candidates
+    candidates=$(awk -F'|' -v n="$name" -v c="$canonical" \
+        '$2 == n || (c != n && $2 == c) { print $1 }' "$reg")
 
-  # Verify panes still exist in tmux (drop stale entries from killed sessions)
-  local matches=""
-  local p liveSessions
-  liveSessions=$(otmux sessions -F "#{session_name}" 2>/dev/null)
-  while IFS= read -r p; do
-    [ -z "$p" ] && continue
-    local sessOfPane="${p%%:*}"
-    echo "$liveSessions" | grep -qx "$sessOfPane" || continue
-    matches="${matches}${p}"$'\n'
-  done <<< "$candidates"
+    # Verify panes still exist in tmux (drop stale entries from killed sessions)
+    local p liveSessions existing=""
+    liveSessions=$(otmux sessions -F "#{session_name}" 2>/dev/null)
+    while IFS= read -r p; do
+      [ -z "$p" ] && continue
+      local sessOfPane="${p%%:*}"
+      echo "$liveSessions" | grep -qx "$sessOfPane" || continue
+      existing="${existing}${p}"$'\n'
+    done <<< "$candidates"
+    existing=$(echo "$existing" | grep -v '^$' | sort -u)
+
+    if [ -n "$existing" ]; then
+      matches=$(private.hiveMind.resolve.guard "$existing" "$live")
+      if [ -z "$matches" ]; then
+        error.log "resolve: REFUSING '$name' — every registry row is STALE (no live agent there): $(echo $existing)"
+        echo "resolve: REFUSING '$name' — stale registry row(s) $(echo $existing) point at a shell / non-agent" >&2
+        return 2
+      fi
+    fi
+  fi
 
   matches=$(echo "$matches" | grep -v '^$' | sort -u)
   local matchCount
@@ -2111,6 +2182,7 @@ hiveMind.resolve() # <agentName> <?session> # resolve agent name to pane target;
   fi
 
   if [ "$matchCount" -eq 1 ]; then
+    [ "$fromLive" -eq 1 ] && private.hiveMind.resolve.heal "$matches" "$(printf '%s\n' "$live" | awk -F'|' -v p="$matches" '$1 == p { print $2; exit }')"
     debug.log "resolve: $name → $matches (unique match across teams)"
     echo "$matches"
     return 0
@@ -2125,6 +2197,7 @@ hiveMind.resolve() # <agentName> <?session> # resolve agent name to pane target;
     if [ -n "$callerSession" ]; then
       callerMatch=$(echo "$matches" | grep "^${callerSession}:" | head -1)
       if [ -n "$callerMatch" ]; then
+        [ "$fromLive" -eq 1 ] && private.hiveMind.resolve.heal "$callerMatch" "$(printf '%s\n' "$live" | awk -F'|' -v p="$callerMatch" '$1 == p { print $2; exit }')"
         debug.log "resolve: $name → $callerMatch (ambiguous, preferred caller session $callerSession)"
         echo "$callerMatch"
         return 0
@@ -2227,6 +2300,9 @@ private.hiveMind.channel.resolve() # <agentName|pane> # resolve agent name to be
     echo "pane|${pane_target}"
     return 0
   fi
+  # Rule 2: resolve REFUSED (only stale rows pointing at a shell / non-agent) —
+  # stop here. Falling through to the API channel would deliver elsewhere.
+  [ $rc -eq 2 ] && return 2
 
   # Channel 2: agentRoom API (if backend is running)
   if command -v agentRoom >/dev/null 2>&1; then
@@ -2316,9 +2392,18 @@ hiveMind.agent.send() # <agentName> <message> # context-aware send: idle→INFOR
     return 0
   fi
 
-  local channel
+  local channel chRc
   channel=$(private.hiveMind.channel.resolve "$name")
-  if [ $? -ne 0 ]; then
+  chRc=$?
+  if [ $chRc -eq 2 ]; then
+    # Rule 2 — the only rows for this name are STALE (pane is a shell / not that
+    # agent). REFUSE loudly; never type it into a shell, never queue it for later.
+    error.log "agent.send: REFUSING '$name' — stale registry row(s), no live '$name' agent (see: hiveMind resolve $name). Nothing sent, nothing queued."
+    echo "agent.send: REFUSING '$name' — stale registry row(s), no live '$name' agent. Nothing sent, nothing queued." >&2
+    create.result 1 "refused-stale: $name"
+    return 1
+  fi
+  if [ $chRc -ne 0 ]; then
     error.log "No communication channel available for agent '$name'"
     create.result 1 "no-channel: $name"
     return 1
@@ -2402,7 +2487,7 @@ hiveMind.agent.rewind() # <name> <?option:2> <?auth> # Controller: PEER-rewind a
   # Resolve name → pane (searches all teams; caller-session disambiguates).
   local pane resolveRc
   pane=$(hiveMind.resolve "$name" 2>/dev/null); resolveRc=$?
-  if [ "$resolveRc" -ne 0 ] || [ -z "$pane" ] || ! this.isPaneTarget "$pane"; then
+  if [ "$resolveRc" -ne 0 ] || [ -z "$pane" ] || ! private.hiveMind.isPaneTarget "$pane"; then
     error.log "agent.rewind: cannot resolve '$name' to a live pane"; create.result 1 "no-pane: $name"; return 1
   fi
 
@@ -2492,7 +2577,7 @@ hiveMind.agent.state.set() # <role> <STATE> # set operator override state for an
     error.log "Usage: hiveMind agent.state.set <role> <STATE>"
     return 1
   fi
-  if ! this.isRoleName "$role"; then
+  if ! private.hiveMind.isRoleName "$role"; then
     error.log "agent.state.set: invalid role '$role'"
     return 1
   fi
@@ -2557,7 +2642,7 @@ hiveMind.team.state.set() # <session> <STATE> # set operator override for ALL ag
     error.log "Usage: hiveMind team.state.set <session> <STATE>"
     return 1
   fi
-  if ! this.isSessionName "$session"; then
+  if ! private.hiveMind.isSessionName "$session"; then
     error.log "team.state.set: invalid session '$session'"
     return 1
   fi
@@ -2686,7 +2771,7 @@ hiveMind.delegate() # <agentName> <description> <?from:PO> # write task file and
 
   # SC-E.2 P2: agent name flows into filesystem path (task file name) — reject
   # path-traversal vectors (slashes, ..) via isRoleName.
-  if ! this.isRoleName "$name"; then
+  if ! private.hiveMind.isRoleName "$name"; then
     error.log "delegate: invalid agent name '$name' (alphanumeric + dot/dash/underscore, max 40)"
     return 1
   fi
@@ -2761,11 +2846,11 @@ hiveMind.task.delegate() # <sshHost> <pane> <taskFile> <?message> # delegate tas
 
   # SC-E.2 P3: sshHost is a command-injection vector (flows to ssh "$host").
   # Pane target flows to remote tmux — same ingress hardening as local.
-  if ! this.isSshHost "$sshHost"; then
+  if ! private.hiveMind.isSshHost "$sshHost"; then
     error.log "task.delegate: invalid sshHost '$sshHost' (alphanumeric/dot/dash/underscore, max 64)"
     return 1
   fi
-  if ! this.isPaneTarget "$pane"; then
+  if ! private.hiveMind.isPaneTarget "$pane"; then
     error.log "task.delegate: invalid pane target '$pane' (expected session:window.pane or %N)"
     return 1
   fi
@@ -3024,7 +3109,7 @@ hiveMind.roles.list.uuids() # <role> # list all session UUIDs that ever ran as <
   fi
 
   # SC-E.2 P2: role flows into JSONL glob — reject path traversal via isRoleName.
-  if ! this.isRoleName "$role"; then
+  if ! private.hiveMind.isRoleName "$role"; then
     error.log "roles.list.uuids: invalid role '$role' (alphanumeric + dot/dash/underscore, max 40)"
     return 1
   fi
@@ -3533,7 +3618,7 @@ private.hiveMind.snapshot.row.valid() # <row> # SC-F.2/3 — true if row passes 
   IFS='|' read -r sess addr role uuid title cwd model kind <<< "$row"
 
   # Field 1 — session: required, tmux session name format
-  if ! this.isSessionName "$sess"; then
+  if ! private.hiveMind.isSessionName "$sess"; then
     warn.log "snapshot row reject: invalid session '$sess'"
     return 1
   fi
@@ -3543,12 +3628,12 @@ private.hiveMind.snapshot.row.valid() # <row> # SC-F.2/3 — true if row passes 
     return 1
   fi
   # Field 3 — role: empty allowed, otherwise isRoleName
-  if [ -n "$role" ] && ! this.isRoleName "$role"; then
+  if [ -n "$role" ] && ! private.hiveMind.isRoleName "$role"; then
     warn.log "snapshot row reject: invalid role '$role' (sess=$sess)"
     return 1
   fi
   # Field 4 — uuid: empty allowed, otherwise canonical UUID
-  if [ -n "$uuid" ] && ! this.isUuid "$uuid"; then
+  if [ -n "$uuid" ] && ! private.hiveMind.isUuid "$uuid"; then
     warn.log "snapshot row reject: invalid uuid '$uuid' (sess=$sess)"
     return 1
   fi
@@ -3557,7 +3642,7 @@ private.hiveMind.snapshot.row.valid() # <row> # SC-F.2/3 — true if row passes 
   for f in "title:$title" "cwd:$cwd" "model:$model" "kind:$kind"; do
     label="${f%%:*}"
     local val="${f#*:}"
-    if [ -n "$val" ] && ! this.isPipeSafe "$val"; then
+    if [ -n "$val" ] && ! private.hiveMind.isPipeSafe "$val"; then
       warn.log "snapshot row reject: pipe/newline in $label='$val' (sess=$sess)"
       return 1
     fi
@@ -3583,7 +3668,7 @@ hiveMind.teams.restore() # <?snapshotFile> <?mode:join|fork> <?sessionFilter> # 
   # Arg classification (positional, OOSH-style — no flags):
   #   fork | join                              → forkMode
   #   existing file on disk                    → snapshot path
-  #   matches this.isSessionName (alpha-num + .-_) → sessionFilter (only that session is restored)
+  #   matches private.hiveMind.isSessionName (alpha-num + .-_) → sessionFilter (only that session is restored)
   # SC-F#7 (post-McDonges-disaster): sessionFilter scopes the restore to ONE
   # session instead of every row in the snapshot. Prevents bulk-explosion when
   # team.migrate calls back into restore on the remote.
@@ -3600,7 +3685,7 @@ hiveMind.teams.restore() # <?snapshotFile> <?mode:join|fork> <?sessionFilter> # 
       *)
         if [ -f "$arg" ]; then
           [ -z "$snapfile" ] && { snapfile="$arg"; snapfileExplicit="yes"; }
-        elif this.isSessionName "$arg" 2>/dev/null; then
+        elif private.hiveMind.isSessionName "$arg" 2>/dev/null; then
           [ -z "$sessionFilter" ] && sessionFilter="$arg"
         else
           # Looks like a path the caller meant — but file doesn't exist. Record
@@ -3853,11 +3938,11 @@ hiveMind.team.migrate() # <session> <sshHost> <?snapshotFile> # migrate ONE team
     return 1
   fi
   # Ingress P3 — SC-E.2 pattern
-  if ! this.isSessionName "$session"; then
+  if ! private.hiveMind.isSessionName "$session"; then
     error.log "team.migrate: invalid session name '$session'"
     return 1
   fi
-  if ! this.isPipeSafe "$session"; then
+  if ! private.hiveMind.isPipeSafe "$session"; then
     error.log "team.migrate: '|' or newline in session name — rejected"
     return 1
   fi
@@ -4022,11 +4107,11 @@ hiveMind.protected.team.import() # <session> # merge ~/config/{roles,sessions,te
     return 1
   fi
   # SC-E.2 P3 ingress — observer family is the highest-leverage attack surface
-  if ! this.isSessionName "$session"; then
+  if ! private.hiveMind.isSessionName "$session"; then
     error.log "protected.team.import: invalid session '$session'"
     return 1
   fi
-  if ! this.isPipeSafe "$session"; then
+  if ! private.hiveMind.isPipeSafe "$session"; then
     error.log "protected.team.import: '|' or newline in session — rejected"
     return 1
   fi
@@ -4067,7 +4152,7 @@ hiveMind.teams.migrate() # <sshHost> <?snapshotFile> # migrate team to remote ma
   fi
 
   # SC-E.2 P3: sshHost is command-injection vector — flows to ssh "$host".
-  if ! this.isSshHost "$host"; then
+  if ! private.hiveMind.isSshHost "$host"; then
     error.log "teams.migrate: invalid sshHost '$host' (alphanumeric/dot/dash/underscore, max 64)"
     return 1
   fi
@@ -4470,7 +4555,7 @@ hiveMind.team.push() # <host> <?teamSession> # push entire team to target host w
     error.log "Usage: hiveMind team.push <host> <?teamSession>"
     return 1
   fi
-  if ! this.isSshHost "$host"; then
+  if ! private.hiveMind.isSshHost "$host"; then
     error.log "team.push: invalid host '$host'"
     return 1
   fi
@@ -4582,7 +4667,7 @@ hiveMind.team.pull() # <sshHost> # pull team config from remote machine
   fi
 
   # SC-E.2 P3: sshHost is command-injection vector — flows to ssh "$host".
-  if ! this.isSshHost "$host"; then
+  if ! private.hiveMind.isSshHost "$host"; then
     error.log "team.pull: invalid sshHost '$host' (alphanumeric/dot/dash/underscore, max 64)"
     return 1
   fi
@@ -4898,11 +4983,11 @@ hiveMind.protected.session.renamed() # <oldName> <newName> # update all env file
   # containing '|', spaces, or shell-meta chars would corrupt the env or
   # behave as a sed metachar. Highest-leverage observer: every otmux rename
   # flows through here.
-  if ! this.isSessionName "$old" || ! this.isSessionName "$new"; then
+  if ! private.hiveMind.isSessionName "$old" || ! private.hiveMind.isSessionName "$new"; then
     error.log "protected.session.renamed: invalid name(s) '$old' → '$new' — rejected"
     return 1
   fi
-  if ! this.isPipeSafe "$old" || ! this.isPipeSafe "$new"; then
+  if ! private.hiveMind.isPipeSafe "$old" || ! private.hiveMind.isPipeSafe "$new"; then
     error.log "protected.session.renamed: '|' or newline in name(s) — rejected"
     return 1
   fi
@@ -4931,47 +5016,6 @@ hiveMind.protected.panes.shifted() # <session> # B5.1 observer — emits panes.s
   info.log "Panes shifted in $session — registry refreshed"
 }
 
-private.hiveMind.pane.pushRoleEnv() { # <pane> <newRole> # Bug #3 — push HIVEMIND_ROLE update to pane shell
-  # After swap/move, the pane index has changed but the shell process retained
-  # its old HIVEMIND_ROLE export. The env value itself is NOT a source of truth
-  # for the sender prefix anymore (Tron P0 2026-05-12 LATE: prefix now reads
-  # registry only, never env — env was prone to staleness). We still push the
-  # updated env here so any FUTURE Claude process started in this pane inherits
-  # the correct role (bootstrap/respawn read it at launch time), and so user
-  # commands in the shell see consistent `$HIVEMIND_ROLE`.
-  #
-  # Strategy: only push the export when pane is running a plain shell. Sending
-  # to a Claude Code TUI would inject text into the agent's input prompt —
-  # harmful.
-  local pane="$1" newRole="$2"
-  [ -z "$pane" ] || [ -z "$newRole" ] && return 0
-  # Use raw tmux to avoid re-entering the OOSH dispatch chain (info.log noise
-  # would pollute $cmd at higher LOG_LEVEL). hiveMind already invokes tmux
-  # directly elsewhere via otmux which uses tmux -u; here we need a single
-  # display-message read, no flag stacking — plain `tmux` is fine.
-  local cmd
-  cmd=$(tmux display-message -p -t "$pane" '#{pane_current_command}' 2>/dev/null)
-  cmd="${cmd##*$'\n'}"   # last line only — defensive
-  case "$cmd" in
-    bash|zsh|sh|fish)
-      # Verify it's not a Claude Code child process running under bash
-      if "$OOSH_DIR/claudeCode" process.running "$pane" 2>/dev/null; then
-        debug.log "Skipping HIVEMIND_ROLE update on $pane — Claude running under shell"
-        return 0
-      fi
-      otmux send.enter "$pane" "export HIVEMIND_ROLE=$newRole" 2>/dev/null
-      debug.log "Pushed HIVEMIND_ROLE=$newRole to shell at $pane"
-      ;;
-    *)
-      # Claude/node/other TUI — env update would inject into prompt; skip.
-      # Registry alone is authoritative for send.prefix (Tron P0); no env-fallback
-      # needed here. Bootstrap/respawn will pick up the correct role from the
-      # shell env at next launch if/when a new Claude starts in this pane.
-      debug.log "Skipping HIVEMIND_ROLE update on $pane (cmd=$cmd) — TUI"
-      ;;
-  esac
-}
-
 hiveMind.protected.panes.swapped() # <session> <paneA> <paneB> # B5.1 observer — emits panes.swapped event (SC-C.6)
 {
   # View → Controller bridge for tmux swap-pane. SC-C.6 migration: thin emitter;
@@ -4986,15 +5030,15 @@ hiveMind.protected.panes.swapped() # <session> <paneA> <paneB> # B5.1 observer �
   local checkA="$a" checkB="$b"
   [[ "$a" != *:* ]] && [ -n "$session" ] && checkA="${session}:${a}"
   [[ "$b" != *:* ]] && [ -n "$session" ] && checkB="${session}:${b}"
-  if ! this.isPaneTarget "$checkA" || ! this.isPaneTarget "$checkB"; then
+  if ! private.hiveMind.isPaneTarget "$checkA" || ! private.hiveMind.isPaneTarget "$checkB"; then
     error.log "protected.panes.swapped: invalid pane target(s) '$a' / '$b' — rejected"
     return 1
   fi
-  if ! this.isPipeSafe "$a" || ! this.isPipeSafe "$b"; then
+  if ! private.hiveMind.isPipeSafe "$a" || ! private.hiveMind.isPipeSafe "$b"; then
     error.log "protected.panes.swapped: '|' or newline in pane args — rejected"
     return 1
   fi
-  if [ -n "$session" ] && ! this.isSessionName "$session"; then
+  if [ -n "$session" ] && ! private.hiveMind.isSessionName "$session"; then
     error.log "protected.panes.swapped: invalid session '$session' — rejected"
     return 1
   fi
@@ -5010,11 +5054,11 @@ hiveMind.protected.pane.moved() # <fromPane> <toPane> # B5.1 observer — emits 
   # SC-E.2 P3 — both pane targets must be canonical session:win.pane or %N,
   # pipe-safe. Pane registry rename via this observer is unrecoverable if
   # corrupted (entries lost).
-  if ! this.isPaneTarget "$from" || ! this.isPaneTarget "$to"; then
+  if ! private.hiveMind.isPaneTarget "$from" || ! private.hiveMind.isPaneTarget "$to"; then
     error.log "protected.pane.moved: invalid pane target(s) '$from' → '$to' — rejected"
     return 1
   fi
-  if ! this.isPipeSafe "$from" || ! this.isPipeSafe "$to"; then
+  if ! private.hiveMind.isPipeSafe "$from" || ! private.hiveMind.isPipeSafe "$to"; then
     error.log "protected.pane.moved: '|' or newline in pane args — rejected"
     return 1
   fi
@@ -5041,11 +5085,11 @@ hiveMind.registry.remove() # <pane> # remove registry entry for a pane
   fi
   # SC-E.2 P3 — (a) regex, (b) pipe-safe. Existence (c) is the registry-grep
   # below (we WANT the entry to exist to remove it; tmux liveness irrelevant).
-  if ! this.isPaneTarget "$target"; then
+  if ! private.hiveMind.isPaneTarget "$target"; then
     error.log "registry.remove: invalid pane target '$target' (expected session:win.pane or %N)"
     return 1
   fi
-  if ! this.isPipeSafe "$target"; then
+  if ! private.hiveMind.isPipeSafe "$target"; then
     error.log "registry.remove: pane target '$target' contains '|' or newline — rejected"
     return 1
   fi
@@ -5081,11 +5125,11 @@ hiveMind.agent.rename() # <agentName> <newName> # rename agent: /rename + pane.l
   # format. Existing name is the lookup key (resolved below via hiveMind.resolve
   # — that's the (c) existence layer for source side). Validate target name
   # format + pipe-safety for the destination side.
-  if ! this.isRoleName "$newName"; then
+  if ! private.hiveMind.isRoleName "$newName"; then
     error.log "agent.rename: invalid new role name '$newName' (must be [A-Za-z][A-Za-z0-9._-]{0,39})"
     return 1
   fi
-  if ! this.isPipeSafe "$newName"; then
+  if ! private.hiveMind.isPipeSafe "$newName"; then
     error.log "agent.rename: new name '$newName' contains '|' or newline — rejected"
     return 1
   fi
@@ -5113,9 +5157,9 @@ hiveMind.agent.rename() # <agentName> <newName> # rename agent: /rename + pane.l
   # a new custom-title entry in the JSONL; discover picks it up). Non-invasive.
   hiveMind.registry.refresh "$session" >/dev/null
 
-  # SC-C.3 — emit agent.renamed. Handlers (registry, title, role_env) replicate
-  # steps 2+3 idempotently AND push HIVEMIND_ROLE to the pane shell (which
-  # rename did NOT do before). Direct calls retained during Sprint 1 transition.
+  # SC-C.3 — emit agent.renamed. Handlers (registry, title) replicate steps 2+3
+  # idempotently. No keystrokes into the pane (the role_env push was removed —
+  # oosh-po 2026-10-28). Direct calls retained during Sprint 1 transition.
   private.hiveMind.events.emit "agent.renamed" "$target" "$name" "$newName"
 
   success.log "Renamed $name → $newName ($target)"
@@ -6132,7 +6176,7 @@ hiveMind.team.setup() # <roles> <?session> # create N-pane session with agents f
   fi
 
   # SC-E.2 P2: session name flows to tmux + tronMonitor + env files — reject garbage.
-  if ! this.isSessionName "$session" || ! this.isPipeSafe "$session"; then
+  if ! private.hiveMind.isSessionName "$session" || ! private.hiveMind.isPipeSafe "$session"; then
     error.log "team.setup: invalid session name '$session' (must match tmux name format, no pipes)"
     return 1
   fi
@@ -6846,15 +6890,15 @@ hiveMind.agent.restart.remote() # <agentName> <sshHost> <?pane> # restart agent 
 
   # SC-E.2 P3: role + sshHost defense. role becomes registry lookup key;
   # sshHost flows to ssh "$host" (command-injection vector).
-  if ! this.isRoleName "$role"; then
+  if ! private.hiveMind.isRoleName "$role"; then
     error.log "agent.restart.remote: invalid role '$role' (alphanumeric + dot/dash/underscore, max 40)"
     return 1
   fi
-  if ! this.isSshHost "$host"; then
+  if ! private.hiveMind.isSshHost "$host"; then
     error.log "agent.restart.remote: invalid sshHost '$host' (alphanumeric/dot/dash/underscore, max 64)"
     return 1
   fi
-  if [ -n "$remotePane" ] && ! this.isPaneTarget "$remotePane"; then
+  if [ -n "$remotePane" ] && ! private.hiveMind.isPaneTarget "$remotePane"; then
     error.log "agent.restart.remote: invalid pane '$remotePane' (expected session:window.pane or %N)"
     return 1
   fi
@@ -7076,7 +7120,7 @@ hiveMind.team.setup.full() # <?session> # bootstrap full team: Agent Teacher + E
   local session="${1:-$(private.hiveMind.active.team)}"
 
   # SC-E.2 P2: session name flows to tmux + tronMonitor + env files — reject garbage.
-  if ! this.isSessionName "$session" || ! this.isPipeSafe "$session"; then
+  if ! private.hiveMind.isSessionName "$session" || ! private.hiveMind.isPipeSafe "$session"; then
     error.log "team.setup.full: invalid session name '$session' (must match tmux name format, no pipes)"
     return 1
   fi
@@ -7263,11 +7307,11 @@ hiveMind.team.remove() # <session> # unregister a team session
   # SC-E.2 P3 triple defense — (a) regex, (b) pipe-safe. Existence (c) is
   # the registry-grep check below — for removal we want session-in-registry,
   # not session-in-tmux (a team can be removed AFTER its tmux session died).
-  if ! this.isSessionName "$session"; then
+  if ! private.hiveMind.isSessionName "$session"; then
     error.log "team.remove: invalid session name '$session' (must match [A-Za-z0-9_][A-Za-z0-9_.-]*)"
     return 1
   fi
-  if ! this.isPipeSafe "$session"; then
+  if ! private.hiveMind.isPipeSafe "$session"; then
     error.log "team.remove: session name '$session' contains '|' or newline — rejected"
     return 1
   fi
@@ -7332,7 +7376,7 @@ hiveMind.team.switch() # <session> # set the active team context
 
   # SC-E.2 P2: session name is written to active-team file — reject garbage
   # before it pollutes downstream readers.
-  if ! this.isSessionName "$session" || ! this.isPipeSafe "$session"; then
+  if ! private.hiveMind.isSessionName "$session" || ! private.hiveMind.isPipeSafe "$session"; then
     error.log "team.switch: invalid session name '$session' (must match tmux name format, no pipes)"
     return 1
   fi
@@ -7501,21 +7545,8 @@ private.hiveMind.context.live.jsonl() { # <pane> # echo path to the live NON-ZER
   [ -z "$target" ] && return 1
   local projd="$HOME/.claude/projects" dir f
 
-  # true iff file has ≥1 assistant record whose TOTAL (input+cache_create+cache_read) > 0.
-  local hasNonZero='
-import sys, json
-with open(sys.argv[1]) as fh:
-    for line in fh:
-        if "\"input_tokens\"" not in line: continue
-        try:
-            d=json.loads(line)
-            if d.get("type")=="assistant":
-                u=d.get("message",{}).get("usage",{})
-                if u and "input_tokens" in u:
-                    if u["input_tokens"]+u.get("cache_creation_input_tokens",0)+u.get("cache_read_input_tokens",0) > 0:
-                        print("1"); break
-        except: pass
-'
+  # "has NON-ZERO usage" = the shared reader's 'first' mode (stops at the first total>0 record, as the
+  # replaced python broke on the first non-zero line — no whole-file scan of a big session).
   local cand
   for cand in \
     "$("$OOSH_DIR/claudeCode" session.current "$target" 2>/dev/null)" \
@@ -7523,43 +7554,25 @@ with open(sys.argv[1]) as fh:
     [ -z "$cand" ] && continue
     for dir in "$projd"/*/; do
       f="${dir}${cand}.jsonl"
-      if [ -f "$f" ] && [ -n "$(python3 -c "$hasNonZero" "$f" 2>/dev/null)" ]; then
+      if [ -f "$f" ] && [ -n "$("$OOSH_DIR/claudeCode" jsonl.usage "$f" first 2>/dev/null)" ]; then
         echo "$f"; return 0
       fi
     done
   done
 
-  # 3. Fallback — agentName match, newest-mtime file that has NON-ZERO usage.
+  # 3. Fallback — agentName match, newest-mtime file that has NON-ZERO usage. Same rule as the replaced
+  #    python: grep order, non-zero files only, SUB-SECOND mtime (it compared float getmtime), strict >
+  #    (first file wins a tie).
   local role
   role=$(private.hiveMind.registry.get "$target" 2>/dev/null)
   if [ -n "$role" ]; then
-    local best
-    best=$(grep -lF "\"agentName\":\"${role}@" "$projd"/*/*.jsonl 2>/dev/null \
-      | python3 -c "
-import sys, json, os
-best=None; best_ts=-1.0
-for path in sys.stdin:
-    path=path.strip()
-    if not path: continue
-    nz=False
-    try:
-        with open(path) as fh:
-            for line in fh:
-                if '\"input_tokens\"' not in line: continue
-                try:
-                    d=json.loads(line)
-                    if d.get('type')=='assistant':
-                        u=d.get('message',{}).get('usage',{})
-                        if u and 'input_tokens' in u:
-                            if u['input_tokens']+u.get('cache_creation_input_tokens',0)+u.get('cache_read_input_tokens',0) > 0:
-                                nz=True; break
-                except: pass
-        if nz:
-            m=os.path.getmtime(path)
-            if m>best_ts: best_ts=m; best=path
-    except: pass
-if best: print(best)
-" 2>/dev/null)
+    local best="" bestTs="" p m
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      [ -n "$("$OOSH_DIR/claudeCode" jsonl.usage "$p" first 2>/dev/null)" ] || continue
+      m=$(stat -c %.9Y "$p" 2>/dev/null) || m=$(stat -f %Fm "$p" 2>/dev/null) || continue
+      if [ -z "$bestTs" ] || awk -v a="$m" -v b="$bestTs" 'BEGIN { exit !(a > b) }'; then bestTs="$m"; best="$p"; fi
+    done < <(grep -lF "\"agentName\":\"${role}@" "$projd"/*/*.jsonl 2>/dev/null)
     [ -n "$best" ] && { echo "$best"; return 0; }
   fi
   return 1
@@ -7607,22 +7620,8 @@ private.hiveMind.context.denom.for.target() { # <pane> # echo 1000 or 200
   local jsonl
   jsonl=$(private.hiveMind.context.live.jsonl "$target" 2>/dev/null)
   if [ -n "$jsonl" ]; then
-    local obs
-    obs=$(python3 -c "
-import sys, json
-m=0
-with open(sys.argv[1]) as fh:
-    for line in fh:
-        try:
-            d=json.loads(line)
-            if d.get('type')=='assistant':
-                u=d.get('message',{}).get('usage',{})
-                if u and 'input_tokens' in u:
-                    t=u['input_tokens']+u.get('cache_creation_input_tokens',0)+u.get('cache_read_input_tokens',0)
-                    if t>m: m=t
-        except: pass
-print(m)
-" "$jsonl" 2>/dev/null)
+    local obs   # whole-file max total via the shared reader (empty = no non-zero record = old python's 0)
+    obs=$("$OOSH_DIR/claudeCode" jsonl.usage "$jsonl" max 2>/dev/null)
     if [ -n "$obs" ] && [ "$obs" -gt 200000 ] 2>/dev/null; then
       echo "1000"; return 0
     fi
@@ -7685,32 +7684,17 @@ private.hiveMind.context.from.jsonl.reading() { # <pane> # echo used_k|pct|denom
   # with usage.input_tokens=0); picking the LAST record regardless of value yields a
   # transient 0k FALSE-LOW that masks the cliff — worse than '— never'. Only a NON-ZERO
   # record reflects real context occupancy.
-  local out
-  out=$(DENOM_K="$denomK" python3 -c "
-import sys, json, os
-denomK=int(os.environ.get('DENOM_K','200'))
-last_nonzero=None
-with open(sys.argv[1]) as fh:
-    for line in fh:
-        if '\"input_tokens\"' not in line: continue
-        try:
-            d=json.loads(line)
-            if d.get('type')=='assistant':
-                u=d.get('message',{}).get('usage',{})
-                if u and 'input_tokens' in u:
-                    tot=u['input_tokens']+u.get('cache_creation_input_tokens',0)+u.get('cache_read_input_tokens',0)
-                    if tot>0: last_nonzero=tot     # skip zero-total streaming/stub records
-        except: pass
-if not last_nonzero or last_nonzero<=0:
-    sys.exit(1)                                    # 0-GUARD: no real reading → fail-loud
-denom=denomK*1000
-usedK=round(last_nonzero/1000)
-pct=round(last_nonzero/denom*100)
-if usedK<=0 or pct<=0:
-    sys.exit(1)                                    # VALUE-SANITY: a live agent is never 0k/0%
-if pct>100: pct=100                                # clamp (over-window = compacting imminent)
-print('%d|%d|%d' % (usedK,pct,denomK))
-" "$jsonl" 2>/dev/null)
+  local lastNz out
+  lastNz=$("$OOSH_DIR/claudeCode" jsonl.usage "$jsonl" last 2>/dev/null)   # last total>0 record (R1)
+  [ -z "$lastNz" ] && return 1                                               # 0-GUARD: no real reading → fail-loud
+  # Same arithmetic + order as the replaced python: usedK = round(t/1000), pct = round(t/(denomK*1000)*100),
+  # %.0f = round-half-even on the same IEEE double python round() used. VALUE-SANITY (never 0k/0%) + clamp.
+  out=$(awk -v t="$lastNz" -v dk="$denomK" 'BEGIN {
+    if (dk !~ /^[0-9]+$/ || dk == 0) exit 1
+    u = sprintf("%.0f", t / 1000) + 0; p = sprintf("%.0f", t / (dk * 1000) * 100) + 0
+    if (u <= 0 || p <= 0) exit 1
+    if (p > 100) p = 100                                                     # over-window = compacting imminent
+    printf "%d|%d|%d\n", u, p, dk }' 2>/dev/null)
   # 0-GUARD (belt + suspenders, in bash): reject empty OR a 0k/0% reading — never store it.
   [ -z "$out" ] && return 1
   local uK pP dD
