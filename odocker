@@ -10,9 +10,1248 @@
 # No flags, positional params only. Following: tmux→otmux, ssh→ossh, docker→odocker
 # ============================================================================
 
-# Docker workspaces base directory (persist via: odocker workspace.set <path>)
+# Docker workspaces root. Resolution order:
+#   1. already-set env (odocker.env is sourced from user.env on shell startup)
+#   2. legacy ODOCKER_WORKSPACES= in user.env (pre-migration installs)
+#   3. private.odocker.workspaces.default.get — DockerWorkspaces beside the
+#      Once.sh components base (oo mode.base.get), resolved in odocker.start
+# Update via: odocker workspace.set <?path>   (no path → falls back to the default)
+#          or odocker workspace.init <?path>  (creates it first — `set` refuses a
+#                                              directory that is not there)
+#          or odocker workspace.seed <from>   (creates it and copies <from> in)
 : ${ODOCKER_WORKSPACES:=$(config get ODOCKER_WORKSPACES 2>/dev/null)}
-: ${ODOCKER_WORKSPACES:="/var/dev/EAMD.ucp/Components/com/ceruleanCircle/EAM/1_infrastructure/DockerWorkspaces"}
+
+odocker.workspace.init()     # <?path:$(oo mode.base.get)/../DockerWorkspaces> # create the Docker workspaces directory if it is absent, share it with group dev, then set it for every user of this host (shared $CONFIG_PATH/odocker.env); idempotent #
+{
+  # The verb that is allowed to CREATE. `workspace.set` deliberately rejects a
+  # missing directory (below) so a typo cannot silently persist a path that is
+  # not there; this one makes the directory first and then hands over to it —
+  # wholesale, so the canonicalisation and the persistence trio have exactly
+  # one definition.
+  #
+  # Shape follows the .init family: config.init.user, claudeCode.init,
+  # claudeFlow.init — an optional path, create, delegate, idempotent.
+  local path="$1"
+  if [ -z "$path" ]; then
+    if ! path=$(private.odocker.workspaces.default.get); then
+      error.log "odocker.workspace.init: no Once.sh components base (oo mode.base.get) — give the path explicitly"
+      create.result 4 "no default path" "$1"
+      return $(result)
+    fi
+    info.log "No path given — using default: $path"
+  fi
+  [ -n "$1" ] && shift
+
+  if [ -e "$path" ] && [ ! -d "$path" ]; then
+    error.log "odocker.workspace.init: $path exists and is not a directory"
+    create.result 2 "not a directory: $path" "$1"
+    return $(result)
+  fi
+
+  # mkdir -p is idempotent, so a second call on an existing root is a no-op —
+  # which is what makes this method safe to re-run. Its status IS checked: an
+  # unwritable parent has to fail here, loudly, rather than fall through to
+  # workspace.set and be reported as "Directory not found".
+  local mkdirErr
+  if ! mkdirErr=$(mkdir -p "$path" 2>&1); then
+    mkdirErr="${mkdirErr##*: }"
+    error.log "odocker.workspace.init: cannot create $path: $mkdirErr"
+    create.result 1 "cannot create $path: $mkdirErr" "$1"
+    return $(result)
+  fi
+
+  # Everything else — this.absolutePath, config save odocker ODOCKER,
+  # config add odocker, config unset ODOCKER_WORKSPACES — belongs to
+  # workspace.set and stays there.
+  odocker.workspace.set "$path"
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    create.result "$rc" "created $path but could not set it" "$1"
+    return $(result)
+  fi
+  # The root is for every user of the host: share it with group dev here, once,
+  # for every caller (install, seed, a bare init). A failure is a warning — the
+  # root exists and is set. Only a root of the caller's own (or root's call):
+  # on somebody else's root the share is a sudo chgrp -R over every workspace,
+  # a password prompt for a re-run that only had to set the path.
+  if private.odocker.workspaces.mine "$ODOCKER_WORKSPACES"; then
+    private.this.folder.share "$ODOCKER_WORKSPACES" >/dev/null || warn.log "odocker.workspace.init: $RESULT"
+  else
+    info.log "odocker.workspace.init: $ODOCKER_WORKSPACES is not yours — its group and modes are left as they are"
+  fi
+  create.result 0 "workspace directory set to: $ODOCKER_WORKSPACES" "$1"
+  return $(result)
+}
+
+odocker.workspace.init.completion.path() { compgen -d "$1"; }
+
+
+private.odocker.workspaces.default.get()     #  # the Docker workspaces root beside the Once.sh components base: <parent of oo mode.base.get>/DockerWorkspaces, else beside the Once.sh folder that holds ~/oosh; rc 1 when neither is detectable #
+{
+ # A getter consumed as $(…): no create.result (same exemption as
+ # private.oo.method.stubs.get). The Once.sh components base is the one
+ # documented root (docs/oo.md, oo mode.base.get); DockerWorkspaces sits beside
+ # it. oo is loaded the documented way (docs/ogit.md): script.load, then call.
+ # oo mode.base.get fails on a layout without main/ (a fresh clone): then the
+ # root is derived from where ~/oosh really is — here, so workspace.init,
+ # workspace.seed and the install agree (T-WS-DEFAULT-NO-MAIN).
+ local base="" real
+ # oo as a command — odocker does not load oo (the boss, 2026-10-22)
+ base=$(oo mode.base.get 2>/dev/null </dev/null) || base=""
+ if [ -z "$base" ]; then
+   real=$(private.this.path.canonical "$OOSH_DIR" 2>/dev/null)
+   case "$real" in */Once.sh/*) base="${real%/Once.sh/*}/Once.sh" ;; *) return 1 ;; esac
+ fi
+ echo "${base%/*}/DockerWorkspaces"
+}
+
+
+odocker.workspace.seed()     # <?from> <?path:$(oo mode.base.get)/../DockerWorkspaces> # fill the Docker workspaces root from <from> — a folder, an ossh Host or a URL — by default from WODA.test over ossh, else from test.wo-da.de with wget: what is missing is added, a differing image folder is overwritten only after a yes, then it is shared with group dev and set #
+{
+ # The verb that FILLS a root. Until 2026-10-19 <from> was a local folder
+ # only and a root that held a workspace was never written to — a host
+ # without the EAMD.ucp tree had nothing to seed from, and one that had
+ # workspaces never got a new image. Now (user decision 2026-10-19):
+ # without <from>, WODA.test over ossh, else the URL with wget; an explicit
+ # <from> is used as given. The tree lands in a staging folder first, so a
+ # failed fetch creates no root; the merge adds what is missing and asks
+ # before an overwrite (T-WS-SEED-SOURCES, T-WS-SEED-MERGE). workspace.init
+ # creates and sets the root (reused wholesale); the copy and the group
+ # sharing are the kernel's. A local <from> is only ever read.
+ local from="$1" path stage="" temp="" source="" host url
+ [ "$#" -gt 0 ] && shift
+ # A path-looking <from> is a folder: the refusals of a missing or
+ # Dockerfile-less folder stay (T-WS-SEED). A Host name has no /.
+ case "$from" in
+   ("") ;;
+   (http://*|https://*) ;;
+   (*/*|.|..)
+     if [ ! -d "$from" ]; then
+       error.log "odocker.workspace.seed: <from> is not a directory: $from"
+       create.result 2 "no such folder: $from"
+       return $(result)
+     fi
+     ;;
+ esac
+ if [ -n "$from" ] && [ -d "$from" ]; then
+   if [ -z "$(ODOCKER_WORKSPACES="$from" private.odocker.workspace.list)" ]; then
+     error.log "odocker.workspace.seed: $from holds no Dockerfile workspace — it is not a Docker workspaces root"
+     create.result 3 "no Dockerfile workspace in $from"
+     return $(result)
+   fi
+ fi
+ # Every route lands in a temp folder of its own, a local <from> too (copied:
+ # it is only read), so what must not be copied can be taken out first.
+ if ! temp="$(private.this.temp.dir.get workspaceseed)"; then
+   create.result 1 "odocker.workspace.seed: no temp folder for the tree"
+   error.log "$RESULT"
+   return $(result)
+ fi
+ stage="$temp"
+ if [ -n "$from" ] && [ -d "$from" ]; then
+   if ! private.this.folder.entries.copy "$from" "$stage" >/dev/null; then
+     create.result 1 "odocker.workspace.seed: could not read $from: $RESULT"
+     error.log "$RESULT"
+     rm -rf "$temp"
+     return $(result)
+   fi
+   source="$from"
+ else
+   case "$from" in
+     (http://*|https://*)
+       private.odocker.workspaces.fetch.url "$from" "$stage" && source="$from" ;;
+     ("")
+       host="$(private.odocker.workspaces.source.host.get)"
+       url="$(private.odocker.workspaces.source.url.get)"
+       if private.odocker.workspaces.fetch.ssh "$host" "$stage"; then
+         source="$host"
+       else
+         warn.log "odocker.workspace.seed: $RESULT — trying $url"
+         rm -rf "$stage"; mkdir -p "$stage"
+         private.odocker.workspaces.fetch.url "$url" "$stage" && source="$url"
+       fi
+       ;;
+     (*)
+       private.odocker.workspaces.fetch.ssh "$from" "$stage" && source="$from" ;;
+   esac
+   if [ -z "$source" ]; then
+     create.result 1 "odocker.workspace.seed: nothing fetched — $RESULT"
+     error.log "$RESULT"
+     rm -rf "$temp"
+     return $(result)
+   fi
+ fi
+ # The server's own backup settings stay there: .backup.env names
+ # BACKUP_TARGET=root@WODA.prod:..., and oosh backup run in the local tree
+ # would read it (user decision 2026-10-19, T-WS-SEED-SOURCES). Never copied,
+ # never compared; a local one is left as it is.
+ find "$stage" -name .backup.env -exec rm -f {} + 2>/dev/null
+ path="$1"
+ if [ -z "$path" ]; then
+   if ! path=$(private.odocker.workspaces.default.get); then
+     error.log "odocker.workspace.seed: no Once.sh components base (oo mode.base.get) — give <path> explicitly"
+     create.result 4 "no default path"
+     [ -n "$temp" ] && rm -rf "$temp"
+     return $(result)
+   fi
+ else
+   shift
+ fi
+ if ! odocker.workspace.init "$path" >/dev/null; then
+   [ -n "$temp" ] && rm -rf "$temp"
+   return $(result)
+ fi
+ path="$ODOCKER_WORKSPACES"
+ private.odocker.workspaces.merge "$stage" "$path" "$source"
+ local mergeRc=$? merged="$RESULT"
+ [ -n "$temp" ] && rm -rf "$temp"
+ # init shared the root before the copy, so share again — the copied
+ # entries need group dev too.
+ private.this.folder.share "$path" >/dev/null || warn.log "odocker.workspace.seed: $RESULT"
+ if [ "$mergeRc" -ne 0 ]; then
+   create.result 1 "seeded $path from $source only in part: $merged"
+   error.log "$RESULT"
+   return $(result)
+ fi
+ create.result 0 "seeded $path from $source: $merged"
+ success.log "$RESULT"
+ return $(result)
+}
+
+
+# @TODO [ ] odocker.workspace.seed.completion.from() {
+odocker.parameter.completion.from() {
+  # a folder, or a Host of ~/.ssh/config
+  compgen -d "$1"
+  ossh.parameter.completion.sshConfigHost
+}
+odocker.workspace.seed.completion.path() { compgen -d "$1"; }
+
+odocker.workspace.push()     # <?toHost:WODA.test> <?image:all> <?path:$ODOCKER_WORKSPACES> # bring the Docker workspaces of this computer to <toHost>, the source workspace.seed reads — all, or one <image> (its folder nakedUbuntu/24.04, its image name naked_ubuntu_24_04, or a family nakedUbuntu): a unit missing there is added, a differing one overwritten only after a yes (its diff shown first), an identical one left; nothing there is removed; .claude, .backup.env, *.bak and old/ are never sent #
+{
+ # The twin of workspace.seed: until 2026-10-21 oosh could only fetch, and
+ # the --no-install-recommends Dockerfiles (no Python in the naked images)
+ # never reached WODA.test. The Host tree is fetched as seed fetches it
+ # (read only), every unit here compared with it as merge compares, and what
+ # goes, goes as one tar over one ssh call; the owner there stays the owner
+ # of its root (T-WS-PUSH-ONLY-DIFFERENCES, T-WS-PUSH-ASKS, T-WS-PUSH-SKIPS,
+ # T-WS-PUSH-NO-HOST). <image> (user 2026-10-21): one image or family only,
+ # resolved before anything is fetched — an unknown one is rc 2
+ # (T-WS-PUSH-IMAGE).
+ local host="${1:-$(private.odocker.workspaces.source.host.get)}" image="$2" path="$3" sel="" forSel="" rpath temp stage unit f same answer
+ local added=0 overwritten=0 kept=0 unchanged=0 keptList="" sendUnits="" quoted="" families="" rc
+ [ -n "$path" ] || path="${ODOCKER_WORKSPACES:-$(private.odocker.workspaces.default.get)}"
+ if [ -z "$path" ] || [ ! -d "$path" ] || [ -z "$(ODOCKER_WORKSPACES="$path" private.odocker.workspace.list)" ]; then
+   create.result 3 "odocker.workspace.push: ${path:-no path} holds no Dockerfile workspace — give the Docker workspaces root as <path>"
+   error.log "$RESULT"
+   return $(result)
+ fi
+ case "$image" in
+   (""|all) ;;
+   (*)
+     if ! sel="$(private.odocker.workspaces.push.image.get "$path" "$image")"; then
+       create.result 2 "odocker.workspace.push: no image $image in $path — give its folder (nakedUbuntu/24.04), its image name (naked_ubuntu_24_04) or a family (nakedUbuntu)"
+       error.log "$RESULT"
+       return $(result)
+     fi
+     forSel=" for $sel"
+     ;;
+ esac
+ if ! temp="$(private.this.temp.dir.get workspacepush)"; then
+   create.result 1 "odocker.workspace.push: no temp folder for the tree of $host"
+   error.log "$RESULT"
+   return $(result)
+ fi
+ stage="$temp/host"; mkdir -p "$stage"
+ if ! private.odocker.workspaces.fetch.ssh "$host" "$stage" allowed; then
+   create.result 1 "odocker.workspace.push: nothing sent — $RESULT"
+   error.log "$RESULT"
+   rm -rf "$temp"
+   return $(result)
+ fi
+ # fetch.ssh asked the Host where its root is (host.path.get): RESULT is <host>:<root>
+ rpath="${RESULT#"$host:"}"
+ : > "$temp/send.list"
+ while IFS= read -r unit <&3; do
+   if [ ! -e "$stage/$unit" ] && [ ! -L "$stage/$unit" ]; then
+     private.odocker.workspaces.push.files.get "$path" "$unit" >> "$temp/send.list"
+     sendUnits="$sendUnits$unit"$'\n'; added=$((added + 1)); info.log "new on $host: $unit"
+     continue
+   fi
+   same=yes
+   while IFS= read -r f; do
+     private.odocker.workspaces.entry.same "$path/$f" "$stage/$f" && continue
+     same=no
+     # the question reads the terminal; the diff goes there too, only there
+     if [ -t 0 ]; then
+       if [ -e "$stage/$f" ]; then
+         diff -u --label "$host:$f" --label "here:$f" "$stage/$f" "$path/$f" >&2
+       else
+         diff -u --label "$host:$f (missing)" --label "here:$f" /dev/null "$path/$f" >&2
+       fi
+     fi
+   done < <(private.odocker.workspaces.push.files.get "$path" "$unit")
+   if [ "$same" = yes ]; then
+     unchanged=$((unchanged + 1))
+     continue
+   fi
+   answer="$(private.odocker.workspaces.merge.answer.get "$host:$unit" "the one here")"
+   if [ "$answer" = y ]; then
+     private.odocker.workspaces.push.files.get "$path" "$unit" >> "$temp/send.list"
+     sendUnits="$sendUnits$unit"$'\n'; overwritten=$((overwritten + 1))
+   else
+     kept=$((kept + 1)); keptList="${keptList:+$keptList, }$unit"
+   fi
+ done 3< <( cd "$path" && { find . -mindepth 1 -maxdepth 1 ! -type d; find . -mindepth 2 -maxdepth 2; } | sed 's|^\./||' \
+            | private.odocker.workspaces.push.filter | private.odocker.workspaces.push.select "$sel" | LC_ALL=C sort )
+ RESULT="$added added, $overwritten overwritten, $kept kept, $unchanged unchanged${keptList:+ — kept (differ): $keptList}"
+ if [ ! -s "$temp/send.list" ]; then
+   rm -rf "$temp"
+   create.result 0 "nothing to push to $host:$rpath$forSel: $RESULT"
+   success.log "$RESULT"
+   return $(result)
+ fi
+ # The owner there stays the owner of its root (donges:dev on WODA.test): a
+ # root login would leave root-owned files the group cannot edit. The units
+ # and their family folders, nothing else, get it. A login that is not root
+ # cannot give files away (a fresh root is root:dev, the tart VM 2026-10-21):
+ # it sets the group only, and a family folder only when it is its own — the
+ # files tar wrote are. -- before the owner: macOS chown reads it only there.
+ while IFS= read -r unit; do
+   [ -n "$unit" ] || continue
+   quoted="$quoted $(printf '%q' "$unit")"
+   case "$unit" in (*/*) families="$families $(printf '%q' "${unit%%/*}")" ;; esac
+ done <<< "$sendUnits"
+ local stats="$RESULT"
+ ( cd "$path" && tar -cf - -T "$temp/send.list" ) \
+   | private.ossh.ssh "$host" "cd '$rpath' && { tar --no-same-owner -xf - || exit 1; }; o=\$(stat -c %u:%g . 2>/dev/null || stat -f %u:%g .) || exit 2; g=\${o#*:}; rc=0; if [ \"\$(id -u)\" = 0 ]; then for f in$families; do chown -- \"\$o\" \"\$f\" || rc=2; done; chown -R -- \"\$o\"$quoted || rc=2; else for f in$families; do [ -O \"\$f\" ] && { chgrp -- \"\$g\" \"\$f\" || rc=2; }; done; chgrp -R -- \"\$g\"$quoted || rc=2; fi; exit \$rc" 2>/dev/null
+ rc=$?
+ rm -rf "$temp"
+ case "$rc" in
+   (0) create.result 0 "pushed to $host:$rpath$forSel: $stats"; success.log "$RESULT" ;;
+   (2) create.result 0 "pushed to $host:$rpath$forSel: $stats — the owner there could not be set"; warn.log "$RESULT" ;;
+   (*) create.result 1 "odocker.workspace.push: the copy to $host:$rpath failed (rc $rc) — $stats were to go"; error.log "$RESULT" ;;
+ esac
+ return $(result)
+}
+odocker.parameter.completion.toHost() {
+  ossh.parameter.completion.sshConfigHost
+}
+odocker.workspace.push.completion.image() {
+  # all, every workspace folder, its image name and its family
+  local w
+  echo all
+  # filtered by folder first: the image names of old/ (old_woda_*) never go either
+  private.odocker.workspace.list | private.odocker.workspaces.push.filter | while IFS= read -r w; do
+    echo "$w"; private.odocker.image.resolve.from.workspace "$w"; echo "${w%%/*}"
+  done | sort -u
+}
+odocker.workspace.push.completion.path() { compgen -d "$1"; }
+private.odocker.prereq.package.get()     # <cmd> <?mode:client> # echo the package that provides <cmd> (docker or column) for the package manager in OOSH_PM — for docker the client, or with mode engine the Docker engine of a bare computer (colima on macOS); the command name itself when none is known #
+{
+ # NO create.result — a getter consumed as $(...): SILENT BY CONTRACT.
+ # oo.cmd has no per-platform package names (a package called `docker` is not
+ # Docker on Ubuntu). The one table: a started odocker, odocker prereqs.install
+ # and the raw path of odocker container.docker.install (a container without oosh) ask it.
+ # mode engine: a bare computer runs Docker itself — the engine (macOS: colima,
+ # the Docker VM, plus the client).
+ if [ "$1" = "docker" ] && [ "${2:-client}" = "engine" ]; then
+   case "${OOSH_PM%% *}" in
+     apt-get|dpkg) echo "docker.io" ;;
+     apk)          echo "docker" ;;
+     dnf|yum)      echo "docker-ce docker-ce-cli containerd.io" ;;
+     brew)         echo "colima docker" ;;
+     *)            echo "docker" ;;
+   esac
+   return 0
+ fi
+ case "$1:${OOSH_PM%% *}" in
+   docker:apt-get|docker:dpkg) echo "docker-ce-cli" ;;
+   docker:apk)                 echo "docker-cli" ;;
+   docker:dnf|docker:yum)      echo "docker-ce-cli" ;;
+   column:apt-get|column:dpkg) echo "bsdextrautils" ;;
+   column:apk)                 echo "util-linux-misc" ;;
+   column:dnf|column:yum)      echo "util-linux" ;;
+   *)                          echo "$1" ;;
+ esac
+}
+
+
+private.odocker.prereqs.ensure()     #  # install what odocker needs and the system lacks — docker and column — through oo cmd with the package of this package manager; rc 1 naming what is still missing #
+{
+ # odocker runs docker and pipes its tables through column. A minimal system
+ # — a platform container — has neither: `odocker image.list` died with
+ # `docker: command not found`, `odocker status.show` printed empty tables
+ # (2026-10-05). A present command costs one `command -v`.
+ # Two cases: a container whose host's socket is mounted needs only the
+ # client; a bare computer (no socket) needs the engine, installed and started
+ # on this computer.
+ local cmd pkg missing="" mode="client" reason=""
+ [ -e "$(private.odocker.socket.get)" ] || mode="engine"
+ # A container without the host's socket is no bare computer: no engine can
+ # start there. The client, and RESULT says the socket is missing
+ # (T-ODOCKER-PREREQ-CONTAINER-NO-SOCKET).
+ if [ "$mode" = "engine" ] && private.this.container.is; then
+   mode="client"; missing=" docker-socket"
+   private.odocker.engine.supported || reason="$RESULT"
+ fi
+ for cmd in docker column; do
+   command -v "$cmd" >/dev/null 2>&1 && continue
+   # No engine can run here (a Mac VM): installing one only leaves it behind.
+   if [ "$cmd" = "docker" ] && [ "$mode" = "engine" ] && ! private.odocker.engine.supported; then
+     missing="$missing docker"; reason="$RESULT"; continue
+   fi
+   # The package name depends on the package manager, so it is known first.
+   # oo as a command (the boss, 2026-10-22): the package manager comes back printed
+   [ -n "$OOSH_PM" ] || OOSH_PM=$(oo pm.get 2>/dev/null </dev/null)
+   pkg=$(private.odocker.prereq.package.get "$cmd" "$mode")
+   # docker-ce-cli / docker-ce come from Docker's own repository (apt, dnf/yum).
+   case "$pkg" in
+     docker-ce*) private.odocker.docker.repo.add >/dev/null || warn.log "$RESULT" ;;
+   esac
+   console.log "odocker needs $cmd — installing $pkg"
+   oo cmd "$cmd" "$pkg" >/dev/null </dev/null || missing="$missing $cmd"
+ done
+ # A bare computer: installed is not running. It starts on docker alone — a
+ # column whose install failed (BusyBox has none; util-linux-misc brings it on
+ # Alpine) only spoils the tables (2026-10-06).
+ if [ "$mode" = "engine" ] && command -v docker >/dev/null 2>&1 \
+    && ! docker info >/dev/null 2>&1 && private.odocker.engine.supported; then
+   console.log "odocker: starting the Docker engine of this computer"
+   private.odocker.engine.start || missing="$missing docker-engine"
+ fi
+ # No log here: odocker.start reports it — as a warning, the method still runs.
+ if [ -n "$reason" ]; then
+   create.result 1 "odocker needs:$missing — $reason"
+   return $(result)
+ fi
+ if [ -n "$missing" ]; then
+   create.result 1 "odocker needs:$missing — the install failed; try: oo cmd <command> <package>"
+   return $(result)
+ fi
+ create.result 0 "docker and column present"
+ return $(result)
+}
+
+
+private.odocker.socket.access.ensure()     # <?socket:/var/run/docker.sock> # make the mounted docker socket usable for this user: a group with its GID, created when missing, with this user in it; rc 0, and RESULT sg:<group> when the membership is new to this shell; rc 1 when it cannot #
+{
+ # In a platform container the host's socket is mounted with the HOST's group
+ # number: bash-user got `permission denied` right after the automatic docker
+ # install (2026-10-05). The socket itself is never changed — odocker.container.docker.install:
+ # never chgrp the host's socket. A group with its GID is created when there is
+ # none (as odocker.container.docker.install does from the host), and the user joins it.
+ local socket="${1:-$(private.odocker.socket.get)}" group user
+ if [ ! -e "$socket" ] || docker info >/dev/null 2>&1 || [ "$(id -u)" = "0" ]; then
+   create.result 0 "the docker socket needs nothing"
+   return $(result)
+ fi
+ private.odocker.socket.group.ensure "$socket" || return $(result)
+ group="$RESULT"
+ # This process has the group already: docker fails for another reason, and
+ # neither sg nor a new login changes that (T-ODOCKER-SOCKET-ACCESS).
+ case " $(id -nG 2>/dev/null) " in
+   *" $group "*)
+     create.result 0 "already in group $group, which owns the docker socket — docker fails for another reason"
+     return $(result) ;;
+ esac
+ # No $USER: under `docker exec` there may be none.
+ user=$(id -un 2>/dev/null)
+ # user is a command for odocker, and odocker for user (the boss, 2026-10-22)
+ if ! user group.member.pending "$group" "$user" </dev/null >/dev/null 2>&1; then
+   console.log "odocker: adding $user to group $group, which owns the docker socket"
+   user group.add "$group" "$user" </dev/null >/dev/null 2>&1
+ fi
+ # A membership this process does not have yet: RESULT asks the caller for an
+ # `sg` re-run — with rc 0, because oosh's error trap reports every non-zero
+ # rc ("EXIT 2 Misuse of shell builtins" on every call, 2026-10-05).
+ if user group.member.pending "$group" "$user" </dev/null >/dev/null 2>&1; then
+   create.result 0 "sg:$group"
+ else
+   create.result 1 "could not add $user to group $group"; error.log "$RESULT"
+ fi
+ return $(result)
+}
+
+
+private.odocker.workspaces.mine()     # <dir> # rc 0 when the caller may share <dir> without sudo: it owns <dir>, or it is root #
+{
+ # A predicate (rc only, no create.result), its own function so a test can
+ # stand in for an owner it cannot fake (T-WS-INIT-SHARE-OWN-ONLY).
+ [ -O "$1" ] || [ "$(id -u)" = 0 ]
+}
+
+
+private.odocker.env.chained()     #  # rc 0 when $CONFIG_PATH/user.env chains odocker.env with the exact line config add writes (the dot form, or the legacy source form); a comment or another file that merely mentions odocker.env does not count #
+{
+ # A predicate (rc only, no create.result). Whole-line match: a grep for the
+ # bare name also matched a comment, and the chain was then never written.
+ grep -qxF -e '. $CONFIG_PATH/odocker.env' -e 'source $CONFIG_PATH/odocker.env' "$CONFIG_PATH/user.env" 2>/dev/null
+}
+
+
+odocker.workspace.install()     # <?path:$(oo mode.base.get)/../DockerWorkspaces> # give this host its Docker workspaces root and the shared odocker.env that names it: keep an existing value, else create <path> (default beside the Once.sh base), share it with group dev and set it; idempotent #
+{
+ # Every install writes odocker.env (2026-10-05): only `odocker workspace.set`
+ # did, so a fresh install had no odocker.env and no chain in user.env while
+ # the host had both. workspace.init creates and sets (the default, also
+ # without a main/ folder, is private.odocker.workspaces.default.get's); its
+ # own failure is the answer (T-ODOCKER-WORKSPACES-INSTALL).
+ local path="$1"
+ if [ -z "$path" ] && grep -q '^export ODOCKER_WORKSPACES=' "$CONFIG_PATH/odocker.env" 2>/dev/null; then
+   private.odocker.env.chained || config add odocker
+   create.result 0 "kept: $CONFIG_PATH/odocker.env"
+   return $(result)
+ fi
+ odocker.workspace.init "$path" >/dev/null || return $(result)
+ create.result 0 "$ODOCKER_WORKSPACES"
+ return $(result)
+}
+odocker.workspace.install.completion.path() { compgen -d "$1"; }
+
+
+private.odocker.socket.get()     #  # echo the docker socket of this host: $ODOCKER_SOCKET, else /var/run/docker.sock — mounted from the host in a container, the engine's own on a computer that runs Docker #
+{
+ # NO create.result — a getter consumed as $(...): SILENT BY CONTRACT. One name
+ # for the socket, so the tests can point odocker at a fixture — a started
+ # odocker through ODOCKER_SOCKET (T-ODOCKER-SOCKET-ENV).
+ echo "${ODOCKER_SOCKET:-/var/run/docker.sock}"
+}
+
+
+private.odocker.engine.start()     #  # start the Docker engine of this computer the way it starts services: colima on macOS, else systemd, OpenRC or a SysV service; rc 1 when it does not come up #
+{
+ # A bare computer gets the engine installed (2026-10-05) — installed is not
+ # running. Linux: systemd, else OpenRC (Alpine), else SysV `service`, the
+ # fallback style of ossh's fail2ban/ssh restarts. macOS: colima, the Docker
+ # VM (its socket lives under ~/.colima, owned by the user).
+ # A SysV / OpenRC start returns before dockerd has made its socket: up to
+ # five seconds for it, one loop (T-ODOCKER-ENGINE-START-WAIT).
+ local os="${OOSH_OS:-$(uname -s)}" socket waited=0
+ case "$os" in
+   darwin*|Darwin)
+     colima start >/dev/null 2>&1
+     colima status >/dev/null 2>&1 ;;
+   *)
+     $SUDO systemctl enable --now docker >/dev/null 2>&1 \
+       || { $SUDO rc-update add docker default >/dev/null 2>&1; $SUDO rc-service docker start >/dev/null 2>&1; } \
+       || $SUDO service docker start >/dev/null 2>&1
+     socket=$(private.odocker.socket.get)
+     while [ ! -e "$socket" ] && [ "$waited" -lt 5 ]; do
+       sleep 1; waited=$((waited + 1))
+     done
+     [ -e "$socket" ] ;;
+ esac
+ if [ "$?" = 0 ]; then
+   create.result 0 "the Docker engine of this computer runs"
+ else
+   create.result 1 "the Docker engine of this computer did not start"; error.log "$RESULT"
+ fi
+ return $(result)
+}
+
+
+private.odocker.container.name.new()     # <image> # echo Docker's own random name for a new container of <image>, known before it starts: an empty `docker create` names it, the entry is removed again; nothing when create fails #
+{
+ # NO create.result — a getter consumed as $(...): SILENT BY CONTRACT.
+ # A container odocker starts without a name gets this one, as its name AND
+ # host name: Docker's random name (xenodochial_brown) was unknown inside the
+ # container until a docker program was there, so the install named the
+ # computer by its ID (platform test, 2026-10-05). Docker picks names only on
+ # create, the host name is fixed then too — so a created, never started entry
+ # lends its name and goes.
+ local cid name
+ cid=$(docker create "$1" 2>/dev/null) || return 1
+ [ -n "$cid" ] || return 1
+ name=$(docker container inspect -f '{{.Name}}' "$cid" 2>/dev/null)
+ docker rm "$cid" >/dev/null 2>&1
+ name="${name#/}"
+ [ -n "$name" ] || return 1
+ echo "$name"
+}
+
+
+private.odocker.engine.supported()     #  # rc 0 when this computer can run the Docker engine: Linux outside a container, a Mac only with virtualization (kern.hv_support 1); rc 1 naming why not #
+{
+ # colima runs the engine in a VM. A Mac that is itself a VM (a tart VM:
+ # "Apple M1 Max (Virtual)", no kern.hv_support) cannot run one — odocker
+ # installed colima, docker and lima there and could not start them
+ # (2026-10-06).
+ # A container has no init system to start one: it uses its host's Docker,
+ # through the socket it is started with (T-ODOCKER-ENGINE-SUPPORTED).
+ if private.this.container.is; then
+   create.result 1 "no docker socket is mounted in this container, and no Docker engine can run in it — start the container with the docker option (as odocker container.reset <image> <port> docker does)"
+   return $(result)
+ fi
+ case "${OOSH_OS:-$(uname -s)}" in
+   darwin*|Darwin)
+     if [ "$(sysctl -n kern.hv_support 2>/dev/null)" != "1" ]; then
+       create.result 1 "this Mac cannot run a VM (no virtualization — is it a VM itself?), so no Docker engine can run here"
+       return $(result)
+     fi ;;
+ esac
+ create.result 0 "the Docker engine can run here"
+ return $(result)
+}
+
+odocker.support.check()     #  # rc 0 when Docker can work on this computer: a docker socket is mounted, or a Docker engine can run here; rc 1 and the reason on stdout — su/setup runs it as a command #
+{
+ # Installs nothing: support.* is passed over by the prerequisite step in
+ # odocker.start (T-ODOCKER-SUPPORT-CHECK).
+ [ -e "$(private.odocker.socket.get)" ] && return 0
+ private.odocker.engine.supported >/dev/null 2>&1 && return 0
+ echo "$RESULT"
+ return 1
+}
+
+
+private.odocker.socket.group.ensure()     # <?socket:$(private.odocker.socket.get)> # find the group that owns the docker socket's number, or create one for it — docker, or dockerhost when docker has another number; RESULT is its name, rc 1 when it cannot or when it is the group of root (number 0) #
+{
+ # The socket of a platform container keeps the HOST's group number. One
+ # helper for the socket access of a started odocker and for the install,
+ # which adds every user to this group (Alpine has no sg to apply a new
+ # membership at once, 2026-10-06). The socket itself is never changed.
+ # Only kernel methods: a started odocker has sourced nothing but this — the
+ # os.check.env and $OS_CMD_GROUP_ADD it used ran `sudo -g <gid> docker`
+ # (T-ODOCKER-SOCKET-GROUP-ENSURE).
+ local socket="${1:-$(private.odocker.socket.get)}" gid group
+ gid=$(private.this.path.stat.get "$socket" gid)
+ if [ -z "$gid" ]; then
+   create.result 1 "cannot read the group of $socket"; error.log "$RESULT"; return $(result)
+ fi
+ # Never the group of root: every caller joins users to the answer.
+ if ! private.odocker.socket.gid.check "$gid"; then
+   warn.log "$RESULT"; return $(result)
+ fi
+ group=$(private.this.group.name.get "$gid")
+ if [ -z "$group" ]; then
+   group="docker"
+   private.this.group.exists docker && group="dockerhost"
+   console.log "odocker: the docker socket belongs to group number $gid — creating group $group for it"
+   if ! private.this.group.create "$group" "$gid" || [ "$(private.this.group.name.get "$gid")" != "$group" ]; then
+     create.result 1 "could not create group $group ($gid) for $socket"; error.log "$RESULT"; return $(result)
+   fi
+ fi
+ create.result 0 "$group"
+ return $(result)
+}
+
+odocker.socket.group.ensure()     # <?socket:$(private.odocker.socket.get)> # echo the group that owns the docker socket, created when no group has its number; nothing and rc 2 when there is no socket, nothing and rc 1 when the socket has no usable group (root, unreadable) — user runs it as a command when it installs a user #
+{
+ # Installs nothing: socket.* is passed over by the prerequisite step in
+ # odocker.start (T-ODOCKER-SOCKET-GROUP-ENSURE-PUBLIC).
+ local socket="${1:-$(private.odocker.socket.get)}"
+ [ -e "$socket" ] || return 2
+ private.odocker.socket.group.ensure "$socket" >/dev/null 2>&1 || return 1
+ echo "$RESULT"
+}
+odocker.socket.group.ensure.completion.socket() { compgen -f "${1:-/var/run/}"; }
+
+
+private.odocker.docker.repo.add()     # <?root:/> # add the own package repository of Docker for this package manager — apt (Debian, Ubuntu) and dnf/yum — where docker-ce-cli and docker-ce come from; nothing when it is there; <root> lets a test use a fixture; rc 1 naming what is missing #
+{
+ # Debian 12's docker.io is Docker 20.10 (API 1.41); a host's Docker 29
+ # accepts 1.44 and up — "client version 1.41 is too old" (2026-10-06).
+ # Docker's repository has the current docker-ce-cli, on apt as on dnf/yum.
+ # Once there it is left alone, and a download that fails or is empty leaves
+ # nothing behind: an empty key broke every later apt-get update — curl's rc
+ # was lost in a pipe (T-ODOCKER-DOCKER-REPO-APT).
+ # The data is private.odocker.docker.repo.get's, the download
+ # private.odocker.docker.repo.download's — shared with the add into a
+ # container without oosh (private.odocker.container.repo.add).
+ local root="${1:-/}" pm="${OOSH_PM%% *}" marker file url line arch tmp rc dir fileBefore="" updateOut
+ root="${root%/}"
+ if ! marker=$(private.odocker.docker.repo.get marker "$pm"); then
+   create.result 1 "Docker has no package repository for ${pm:-this package manager} — its own docker package is used"
+   return $(result)
+ fi
+ if [ -e "$root$marker" ]; then
+   create.result 0 "Docker's repository is there: $root$marker"
+   return $(result)
+ fi
+ # curl: private.this.url.download (through repo.download) brings it.
+ # <root>'s own os-release; the architecture of this computer (apt only).
+ arch=$(dpkg --print-architecture 2>/dev/null)
+ if ! url=$(private.odocker.docker.repo.get url "$pm" "$root/etc/os-release" "$arch"); then
+   create.result 1 "Docker's apt repository needs ID and VERSION_CODENAME of $root/etc/os-release and the architecture (arch: ${arch:-?})"
+   return $(result)
+ fi
+ file=$(private.odocker.docker.repo.get file "$pm" "$root/etc/os-release" "$arch")
+ line=$(private.odocker.docker.repo.get line "$pm" "$root/etc/os-release" "$arch")
+ [ -n "$line" ] && oo cmd update-ca-certificates ca-certificates >/dev/null 2>&1 </dev/null
+ if ! dir=$(private.this.temp.dir.get odocker); then
+   create.result 1 "no temporary directory for the download of $url"; return $(result)
+ fi
+ if ! private.odocker.docker.repo.download "$url" "$dir/download"; then
+   rm -rf "$dir"; return $(result)
+ fi
+ tmp="$RESULT"
+ # A failed write removes only what THIS call wrote: the marker was absent
+ # (else it returned above), <file> maybe not — Docker documents
+ # /etc/apt/keyrings/docker.asc, so a person's own setup can hold it
+ # (T-ODOCKER-DOCKER-REPO-CLEANUP).
+ [ -e "$root$file" ] && fileBefore=yes
+ # The download goes to <file>; apt: then the list (the marker) names it.
+ $SUDO install -m 0755 -d "$root${file%/*}" "$root${marker%/*}" \
+   && $SUDO install -m 0644 "$tmp" "$root$file" \
+   && { [ -z "$line" ] || { printf '%s\n' "$line" > "$tmp" \
+          && $SUDO install -m 0644 "$tmp" "$root$marker"; }; }
+ rc=$?
+ rm -rf "$dir"
+ if [ "$rc" != 0 ]; then
+   $SUDO rm -f "$root$marker"
+   [ -n "$fileBefore" ] || $SUDO rm -f "$root$file"
+   create.result 1 "could not add Docker's repository at $root$marker"; return $(result)
+ fi
+ # apt reads its sources again. Its failure may be another repository's or a
+ # mirror's: the written repository stays, so the next call finds the marker
+ # and does nothing; the caller warns and goes on.
+ if [ -n "$line" ] && ! updateOut=$($SUDO apt-get update 2>&1); then
+   updateOut="${updateOut##*$'\n'}"
+   create.result 1 "Docker's repository was added, but the package lists could not be refreshed: ${updateOut:-apt-get update failed} ($root$marker)"
+   return $(result)
+ fi
+ create.result 0 "Docker's repository added for $pm: $root$marker"
+ return $(result)
+}
+
+
+odocker.prereqs.install()     # <?user> # install what odocker needs here and join the group of the docker socket: <user>, else as root every user (uid 1000 and up) in a container and on a computer the one who ran sudo, else this user; nothing under OOSH_NO_INSTALL; idempotent #
+{
+ # The one install of a container: odocker container.docker.install runs this in a container
+ # with oosh (through the prelude), a user can type it there too. The same
+ # methods a started odocker uses — no second package table, no second group
+ # rule (T-ODOCKER-PREREQS-INSTALL, T-ODOCKER-INSTALL-OOSH).
+ local user="$1" group users u missing="" rc=0
+ [ -n "$1" ] && shift
+ if [ -n "$OOSH_NO_INSTALL" ]; then
+   create.result 0 "OOSH_NO_INSTALL is set: nothing installed, no group changed"
+   return $(result)
+ fi
+ private.odocker.prereqs.ensure || { rc=1; missing="$RESULT"; warn.log "$RESULT"; }
+ if [ ! -e "$(private.odocker.socket.get)" ]; then
+   create.result "$rc" "${missing:-odocker prerequisites here}; no docker socket, so no group to join"
+   return $(result)
+ fi
+ private.odocker.socket.group.ensure || return $(result)
+ group="$RESULT"
+ # As root without <user>: every account only in a container (what
+ # odocker container.docker.install runs there). On a computer the socket's group is the local
+ # docker group — root-equivalent — so only the one who ran sudo, else nobody
+ # (T-ODOCKER-PREREQS-INSTALL-WHO).
+ if [ -n "$user" ]; then
+   users="$user"
+ elif [ "$(id -u)" != "0" ]; then
+   users=$(id -un 2>/dev/null)
+ elif private.this.container.is; then
+   users=$(private.odocker.passwd.users.get | tr '\n' ' ')
+ elif [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+   users="$SUDO_USER"
+ else
+   create.result "$rc" "${missing:-odocker prerequisites here}; group $group: nobody joined it — name the user: odocker prereqs.install <user>"
+   warn.log "$RESULT"
+   return $(result)
+ fi
+ # user is a command for odocker (the boss, 2026-10-22: no loads between them)
+ for u in $users; do
+   case " $(id -nG "$u" 2>/dev/null) " in *" $group "*) continue ;; esac
+   console.log "odocker: adding $u to group $group, which owns the docker socket"
+   user group.add "$group" "$u" </dev/null >/dev/null 2>&1 || warn.log "odocker: could not add $u to group $group"
+ done
+ create.result "$rc" "${missing:-odocker prerequisites here}; group $group:${users:+ $users}"
+ return $(result)
+}
+
+
+odocker.prereqs.install.completion.user() {
+  # one candidate per line on stdout; $1 is the word being completed
+  compgen -u "$1"
+}
+private.odocker.container.prereqs.install()     # <container> # install the Docker client and column in a running <container> that has no oosh, with the package names of private.odocker.prereq.package.get, and add its users to the group of the docker socket without renumbering a group; rc 1 naming what failed #
+{
+ # The raw path of odocker container.docker.install: a container WITHOUT oosh, so none of its
+ # methods run there. The package names are the table's
+ # (private.odocker.prereq.package.get), asked on this host with the
+ # container's package manager; the group rule is socket.group.ensure's: the
+ # group of the socket's number, else docker, else dockerhost — an existing
+ # group is never renumbered (T-ODOCKER-INSTALL-RAW).
+ local container="$1" pm cmd pkgs gid group u lookup failed=""
+ [ -n "$1" ] && shift
+ pm=$(docker exec "$container" sh -c 'for pm in apk apt-get dnf yum; do if command -v "$pm" >/dev/null 2>&1; then echo "$pm"; break; fi; done' 2>/dev/null)
+ case "$pm" in
+   apk)     cmd="apk add --no-cache" ;;
+   apt-get) cmd="apt-get update && $(oo pm.env.get apt-get </dev/null) apt-get -y install" ;;
+   dnf|yum) cmd="$pm -y install" ;;
+   *) create.result 1 "no known package manager in $container (apk, apt-get, dnf, yum)"; error.log "$RESULT"
+      return $(result) ;;
+ esac
+ pkgs="$(OOSH_PM="$pm" private.odocker.prereq.package.get docker) $(OOSH_PM="$pm" private.odocker.prereq.package.get column)"
+ # docker-ce-cli (apt, dnf/yum) comes from Docker's repository: added from
+ # this host, as prereqs.ensure adds it on a computer with oosh.
+ case "$pkgs" in
+   docker-ce*) if ! private.odocker.container.repo.add "$container" "$pm"; then
+                 error.log "$RESULT"; return $(result)
+               fi ;;
+ esac
+ console.log "Installing $pkgs in $container ($pm; no oosh there)"
+ if ! docker exec "$container" sh -c "$cmd $pkgs"; then
+   create.result 1 "the install of $pkgs failed in $container"; error.log "$RESULT"
+   return $(result)
+ fi
+ gid=$(docker exec "$container" stat -c %g /var/run/docker.sock 2>/dev/null)
+ if [ -z "$gid" ]; then
+   create.result 0 "installed $pkgs in $container; no docker socket there, so no group"
+   return $(result)
+ fi
+ # The rule is this host's (socket.gid.check); the container only executes.
+ if ! private.odocker.socket.gid.check "$gid"; then
+   create.result 1 "installed $pkgs in $container, but $RESULT"; error.log "$RESULT"
+   return $(result)
+ fi
+ # The group of the socket's number, asked in the container — before and,
+ # after a create, again: a group of that name with another number (an image
+ # committed on another host) makes both creates fail, and its members still
+ # get "permission denied" (T-ODOCKER-INSTALL-RAW-VERIFIED).
+ lookup="getent group $gid 2>/dev/null || grep '^[^:]*:[^:]*:$gid:' /etc/group"
+ group=$(docker exec "$container" sh -c "$lookup" 2>/dev/null | cut -d: -f1)
+ if [ -z "$group" ]; then
+   group="docker"
+   [ -n "$(docker exec "$container" sh -c "getent group docker 2>/dev/null || grep '^docker:' /etc/group" 2>/dev/null)" ] && group="dockerhost"
+   console.log "odocker: the docker socket in $container belongs to group number $gid — creating group $group for it"
+   docker exec "$container" sh -c "groupadd -g $gid $group 2>/dev/null || addgroup -g $gid $group" >/dev/null 2>&1
+   if [ "$(docker exec "$container" sh -c "$lookup" 2>/dev/null | cut -d: -f1)" != "$group" ]; then
+     create.result 1 "installed $pkgs in $container, but group number $gid of its docker socket is not $group — is there a $group with another number? Nobody was added"
+     error.log "$RESULT"; return $(result)
+   fi
+ fi
+ # A member is left alone: BusyBox addgroup fails for one, so a second
+ # install would report it.
+ for u in $(docker exec "$container" awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd 2>/dev/null); do
+   case " $(docker exec "$container" id -nG "$u" 2>/dev/null) " in *" $group "*) continue ;; esac
+   docker exec "$container" sh -c "usermod -aG $group $u 2>/dev/null || addgroup $u $group 2>/dev/null" || failed="$failed $u"
+ done
+ if [ -n "$failed" ]; then
+   create.result 1 "installed $pkgs in $container; could not add to group $group:$failed"; error.log "$RESULT"
+   return $(result)
+ fi
+ create.result 0 "installed $pkgs in $container; group $group owns its docker socket"
+ return $(result)
+}
+
+
+private.odocker.docker.repo.get()     # <field> <pm> <?osRelease:/etc/os-release> <?arch> # echo one field of the package repository of Docker for package manager <pm>: marker (the file that marks it present), url (what is downloaded), file (where the download goes), line (apt: the source line from ID, VERSION_CODENAME of <osRelease> and <arch>); rc 1 and nothing when <pm> has none or apt lacks a value #
+{
+ # NO create.result — a getter consumed as $(...): SILENT BY CONTRACT. The one
+ # source of the data of Docker's repository: the local add
+ # (private.odocker.docker.repo.add) and the add into a container without oosh
+ # (private.odocker.container.repo.add) ask it (T-ODOCKER-DOCKER-REPO-GET).
+ # apt: the key is the download, the list (written last) the marker; dnf/yum:
+ # the .repo file is both — what config-manager --add-repo would fetch.
+ local field="$1" pm="${2%% *}" osRelease="${3:-/etc/os-release}" arch="$4" key="/etc/apt/keyrings/docker.asc" id codename
+ case "$pm:$field" in
+   apt-get:marker|dpkg:marker) echo "/etc/apt/sources.list.d/docker.list" ;;
+   apt-get:file|dpkg:file)     echo "$key" ;;
+   apt-get:url|dpkg:url|apt-get:line|dpkg:line)
+     id=$(private.os.release.get ID "$osRelease")
+     codename=$(private.os.release.get VERSION_CODENAME "$osRelease")
+     [ -n "$id" ] && [ -n "$codename" ] && [ -n "$arch" ] || return 1
+     if [ "$field" = url ]; then
+       echo "https://download.docker.com/linux/$id/gpg"
+     else
+       echo "deb [arch=$arch signed-by=$key] https://download.docker.com/linux/$id $codename stable"
+     fi ;;
+   dnf:marker|yum:marker|dnf:file|yum:file) echo "/etc/yum.repos.d/docker-ce.repo" ;;
+   dnf:url|yum:url)   echo "https://download.docker.com/linux/centos/docker-ce.repo" ;;
+   dnf:line|yum:line) ;;
+   *) return 1 ;;
+ esac
+}
+
+
+private.odocker.docker.repo.download()     # <url> <file> # download <url> to <file> of this host: rc 0 and RESULT the file; rc 1 naming why when curl fails or the download is empty, and no file left #
+{
+ # The one checked download is private.this.url.download (moved there
+ # 2026-10-14 for su/setup). <file> lies in the caller's
+ # private.this.temp.dir.get directory, which the caller removes on every exit
+ # path. On this host for a container too: a naked image may have no curl.
+ private.this.url.download "$@"
+}
+
+
+private.odocker.container.repo.add()     # <container> <pm> # add the package repository of Docker to a running <container> without oosh: the data of private.odocker.docker.repo.get from the os-release and architecture of the container, downloaded on this host, written into the container; nothing when its marker is there; rc 1 naming why #
+{
+ # A naked image (ubuntu, debian, almalinux) has no oosh, maybe no curl and no
+ # ca-certificates: the same data and the same download as the local add, done
+ # here, then written into the container. Its ID, VERSION_CODENAME and
+ # architecture are the container's, never this host's (T-ODOCKER-INSTALL-RAW).
+ local container="$1" pm="$2" marker file url line arch osRelease tmp rc dir fileBefore=""
+ [ -n "$1" ] && shift
+ [ -n "$1" ] && shift
+ if ! marker=$(private.odocker.docker.repo.get marker "$pm"); then
+   create.result 1 "Docker has no package repository for ${pm:-this package manager}"
+   return $(result)
+ fi
+ if docker exec "$container" test -e "$marker" 2>/dev/null; then
+   create.result 0 "Docker's repository is there in $container: $marker"
+   return $(result)
+ fi
+ # One private directory for the os-release and the download, removed on
+ # every exit path below.
+ if ! dir=$(private.this.temp.dir.get odocker); then
+   create.result 1 "no temporary directory for the os-release of $container"; return $(result)
+ fi
+ osRelease="$dir/os-release"
+ docker exec "$container" cat /etc/os-release > "$osRelease" 2>/dev/null
+ arch=$(docker exec "$container" dpkg --print-architecture 2>/dev/null)
+ url=$(private.odocker.docker.repo.get url "$pm" "$osRelease" "$arch")
+ file=$(private.odocker.docker.repo.get file "$pm" "$osRelease" "$arch")
+ line=$(private.odocker.docker.repo.get line "$pm" "$osRelease" "$arch")
+ if [ -z "$url" ]; then
+   rm -rf "$dir"
+   create.result 1 "Docker's repository for $container needs ID and VERSION_CODENAME of its /etc/os-release and its architecture (arch: ${arch:-?})"
+   return $(result)
+ fi
+ if ! private.odocker.docker.repo.download "$url" "$dir/download"; then
+   rm -rf "$dir"
+   create.result 1 "$RESULT — nothing was written into $container; check the network of this host, or install oosh in $container and run odocker container.docker.install again"
+   return $(result)
+ fi
+ tmp="$RESULT"
+ # apt fetches the repository over https: the container needs the CA list.
+ if [ -n "$line" ]; then
+   docker exec "$container" sh -c "command -v update-ca-certificates >/dev/null 2>&1 || { apt-get update && $(oo pm.env.get apt-get </dev/null) apt-get -y install ca-certificates; }" >/dev/null 2>&1
+ fi
+ # A failed write removes only what this call wrote: a key the container had
+ # before stays (T-ODOCKER-INSTALL-RAW, as T-ODOCKER-DOCKER-REPO-CLEANUP here).
+ docker exec "$container" test -e "$file" 2>/dev/null && fileBefore=yes
+ docker exec "$container" mkdir -p "${file%/*}" "${marker%/*}" \
+   && docker exec -i "$container" sh -c "cat > $file" < "$tmp" \
+   && { [ -z "$line" ] || printf '%s\n' "$line" | docker exec -i "$container" sh -c "cat > $marker"; }
+ rc=$?
+ rm -rf "$dir"
+ if [ "$rc" != 0 ]; then
+   docker exec "$container" rm -f "$marker" >/dev/null 2>&1
+   [ -n "$fileBefore" ] || docker exec "$container" rm -f "$file" >/dev/null 2>&1
+   create.result 1 "could not write Docker's repository into $container"; return $(result)
+ fi
+ create.result 0 "Docker's repository added in $container: $marker"
+ return $(result)
+}
+
+
+private.odocker.socket.gid.check()     # <gid> # rc 0 when users may join the group with number <gid> that owns the docker socket; rc 1 for 0, the group of root (root, wheel), with RESULT saying that no user is added to it and that the owner of the socket on the host must give it a docker group #
+{
+ # The ONE rule for which group of the docker socket users may join, asked on
+ # this host: by private.odocker.socket.group.ensure for a socket here, and by
+ # private.odocker.container.prereqs.install for the number it read inside a
+ # container, which only executes. A socket of root:root (Docker Desktop seen
+ # from a container, a rootful podman or snap socket, a host without a docker
+ # group) made odocker add users to group root (wheel on macOS) — membership
+ # there is far more than docker access (T-ODOCKER-SOCKET-GROUP-ROOT).
+ local gid="$1"
+ [ -n "$1" ] && shift
+ if ! this.isNumber "$gid"; then
+   create.result 1 "not a group number: ${gid:-<none>}"
+ elif [ "$gid" -eq 0 ]; then
+   create.result 1 "the docker socket belongs to the group of root (number 0) — no user is added to it; the owner of the socket on the host must give it a docker group of its own"
+ else
+   create.result 0 "group number $gid owns the docker socket"
+ fi
+ return $(result)
+}
+
+
+private.odocker.passwd.users.get()     # <?passwd:/etc/passwd> # echo the accounts of people in <passwd>, one per line: user number 1000 up to 65533 (65534 is nobody) #
+{
+ # NO create.result — a getter consumed as $(...): SILENT BY CONTRACT.
+ # odocker prereqs.install as root in a container joins these to the socket's
+ # group; <passwd> lets a test use a fixture (T-ODOCKER-PASSWD-USERS-GET,
+ # T-ODOCKER-PREREQS-INSTALL-WHO).
+ local passwd="${1:-/etc/passwd}"
+ awk -F: '$3 >= 1000 && $3 < 65534 { print $1 }' "$passwd" 2>/dev/null
+}
+
+
+odocker.container.ip.get()     # <container> # echo the IP address of the running <container> on its first network; rc 1 + RESULT without <container> or when docker gives none #
+{
+ # A container from `odocker container.run` publishes no port: its sshd is reached at
+ # this address (T-ODOCKER-CONTAINER-IP-GET). A stopped one has none.
+ local container="$1" ip
+ if [ -z "$container" ]; then
+   create.result 1 "Usage: odocker container.ip.get <container>"
+   error.log "$RESULT"
+   return $(result)
+ fi
+ ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$container" 2>/dev/null)
+ ip="${ip%% *}"
+ if [ -z "$ip" ]; then
+   create.result 1 "no IP address for container $container — is it running?"
+   error.log "$RESULT"
+   return $(result)
+ fi
+ create.result 0 "$ip"
+ echo "$ip"
+ return $(result)
+}
+
+# odocker.container.ip.get.completion.container() {
+#   private.odocker.container.list.all
+# }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SEEDING A WORKSPACES ROOT — the sources of odocker workspace.seed
+# User decision 2026-10-19: without <from> the tree comes from the Host
+# WODA.test over ossh (the root the Host names, private.odocker.workspaces.host.path.get —
+# the folder https://test.wo-da.de/EAMD.ucp/... serves), else from that URL with wget.
+# ─────────────────────────────────────────────────────────────────────────────
+
+private.odocker.workspaces.source.host.get()     #  # echo the ossh Host workspace.seed fetches from first — ODOCKER_SEED_HOST, else WODA.test #
+{
+ # NO create.result — a getter consumed as $(...); the override is an
+ # environment variable, not a config line (T-WS-SEED-SOURCES).
+ echo "${ODOCKER_SEED_HOST:-WODA.test}"
+}
+
+private.odocker.workspaces.legacy.path.get()     #  # echo the folder of the OLD layout, where a Host without a usable odocker keeps its Docker workspaces — WODA.test today #
+{
+ # NO create.result — a getter, and only a fallback of host.path.get: the
+ # EAMD.ucp checkout the ONCE server on WODA.test serves. Never a local
+ # default; T-WS-DEFAULT-DERIVED allows /var/dev only here (legacy.path).
+ echo "/var/dev/EAMD.ucp/Components/com/ceruleanCircle/EAM/1_infrastructure/DockerWorkspaces"   # legacy.path
+}
+
+private.odocker.workspaces.host.path.get()     # <host> # echo the Docker workspaces root of <host> as the Host itself names it — its own odocker workspace.get, else the old layout where that folder exists there — nothing and rc 1 when it names none #
+{
+ # NO create.result — a getter consumed as $(...). User 2026-10-21: ask
+ # the Host where its workspaces are (/home/shared/... on Linux,
+ # /Users/shared/... on macOS, whatever workspace.set made it) instead of one
+ # fixed folder; the old path override is gone. One ssh call; the answer counts
+ # only when it is a folder there (T-WS-HOST-PATH). A plain ssh call has
+ # no ~/oosh on the PATH, and odocker sources `this` from there: run it in
+ # ~/oosh with ~/oosh on the PATH (macstudio 2026-10-21: "this: No such
+ # file or directory").
+ local host="$1" legacy path
+ [ -n "$host" ] || return 1
+ legacy="$(private.odocker.workspaces.legacy.path.get)"
+ # path-exception: a string executed on the REMOTE Host by a plain ssh call,
+ # which has no ~/oosh on its PATH and reads no ~/config/user.env.
+ path="$(private.ossh.ssh "$host" "p=\$(cd \"\$HOME/oosh\" 2>/dev/null && PATH=\"\$HOME/oosh:\$PATH\" ./odocker workspace.get </dev/null 2>/dev/null | head -1); [ -n \"\$p\" ] && [ -d \"\$p\" ] || p=''; [ -n \"\$p\" ] || { [ -d '$legacy' ] && p='$legacy'; }; [ -n \"\$p\" ] && echo \"\$p\"" 2>/dev/null | tail -1)"
+ [ -n "$path" ] || return 1
+ echo "$path"
+}
+
+private.odocker.workspaces.source.url.get()     #  # echo the URL workspace.seed downloads from when the Host cannot be used — ODOCKER_SEED_URL, else https://test.wo-da.de/EAMD.ucp/Components/com/ceruleanCircle/EAM/1_infrastructure/DockerWorkspaces #
+{
+ # NO create.result — a getter. A public directory listing of the same
+ # folder; unauthenticated HTTPS is accepted (user decision 2026-10-19).
+ echo "${ODOCKER_SEED_URL:-https://test.wo-da.de/EAMD.ucp/Components/com/ceruleanCircle/EAM/1_infrastructure/DockerWorkspaces}"
+}
+
+private.odocker.workspaces.fetch.ssh()     # <host> <stage> <?empty:refused> # copy the Docker workspaces folder of <host> into the empty folder <stage> with tar over one ssh call — rc 1 + RESULT when <host> is no Host here, allows no key login or the copy fails; a tree without a Dockerfile is a failed copy unless <empty> is allowed (push to a fresh Host) #
+{
+ # One ssh call with tar on both ends: no rsync and no oosh needed on the
+ # Host. The key login is checked first (BatchMode, as ossh install checks
+ # it, ossh:987), so a missing key means "use the URL", not a password
+ # prompt. Silent: the caller logs $RESULT (T-WS-SEED-SOURCES).
+ # seed needs Dockerfiles from its source; push to a freshly installed
+ # Host finds an empty root there and adds everything (T-WS-PUSH-EMPTY-HOST).
+ local host="$1" stage="$2" empty="${3:-refused}" path
+ if [ -z "$host" ] || [ ! -d "$stage" ]; then
+   create.result 1 "private.odocker.workspaces.fetch.ssh requires <host> <stage>"
+   return $(result)
+ fi
+ if ! LOG_DEVICE=/dev/null ossh.config.get "$host" >/dev/null 2>&1; then
+   create.result 1 "$host is no Host in ~/.ssh/config"
+   return $(result)
+ fi
+ if ! private.ossh.ssh -oBatchMode=yes -oControlPath=none "$host" true 2>/dev/null; then
+   create.result 1 "$host allows no key login from here"
+   return $(result)
+ fi
+ if ! path="$(private.odocker.workspaces.host.path.get "$host")"; then
+   create.result 1 "$host names no Docker workspaces root — install oosh there (odocker workspace.get)"
+   return $(result)
+ fi
+ if ! private.ossh.ssh "$host" "cd '$path' && tar -cf - ." 2>/dev/null | tar -xf - -C "$stage" 2>/dev/null \
+    || { [ "$empty" != allowed ] && [ -z "$(ODOCKER_WORKSPACES="$stage" private.odocker.workspace.list)" ]; }; then
+   create.result 1 "could not copy the Docker workspaces of $host:$path"
+   return $(result)
+ fi
+ create.result 0 "$host:$path"
+ return $(result)
+}
+
+private.odocker.workspaces.fetch.url()     # <url> <stage> # download the Docker workspaces tree under <url> into the empty folder <stage> with wget, the listing pages left out — rc 1 + RESULT when wget is missing or the download gives no Dockerfile #
+{
+ # wget the way the install fetches the developking key (oo state 31,
+ # oo:1928): recursive, every depth (WODA nests five levels), the host and the
+ # URL path cut so <stage> starts at the folder itself. The listing pages
+ # wget needs for the links are rejected, and removed where a server names
+ # them otherwise. wget's rc counts a single 404; the answer is whether a
+ # Dockerfile arrived (T-WS-SEED-SOURCES).
+ local url="${1%/}" stage="$2" urlPath cut rc
+ if [ -z "$url" ] || [ ! -d "$stage" ]; then
+   create.result 1 "private.odocker.workspaces.fetch.url requires <url> <stage>"
+   return $(result)
+ fi
+ if ! oo cmd wget >/dev/null 2>&1 </dev/null; then
+   create.result 1 "wget is missing and could not be installed — try: oo cmd wget"
+   return $(result)
+ fi
+ urlPath="${url#*://}"; urlPath="${urlPath#*/}"
+ cut=$(( $(printf '%s' "$urlPath" | tr -cd '/' | wc -c) + 1 ))
+ wget -q -r -l inf -np -nH --cut-dirs="$cut" -R "index.html*" -P "$stage" "$url/" 2>/dev/null; rc=$?
+ find "$stage" -type f -name 'index.html*' -exec rm -f {} + 2>/dev/null
+ if [ -z "$(ODOCKER_WORKSPACES="$stage" private.odocker.workspace.list)" ]; then
+   create.result 1 "the download from $url gave no Dockerfile (wget rc $rc)"
+   return $(result)
+ fi
+ create.result 0 "$url"
+ return $(result)
+}
+
+private.odocker.workspaces.merge()     # <stage> <root> <?source> # put every unit of <stage> — a top-level file or a second-level entry — into <root>: a missing one copied, an identical one left, a differing one overwritten only after a yes on the terminal, an entry only in <root> untouched — RESULT counts added, overwritten, kept and unchanged #
+{
+ # User decision 2026-10-19: add what is missing, ask before overwriting.
+ # A unit is a top-level file or a second-level entry (nakedUbuntu/24.04,
+ # WODA/2.0.0) with everything below it: one question per image folder, not
+ # per file. "Identical" = every file of the source unit is the same here —
+ # files only here never make a difference and are never removed. The units
+ # come in on fd 3, so the question still reads the terminal
+ # (T-WS-SEED-MERGE).
+ local stage="$1" root="$2" source="${3:-$1}" unit dir f same answer
+ local added=0 overwritten=0 kept=0 unchanged=0 keptList="" failed=""
+ if [ ! -d "$stage" ] || [ ! -d "$root" ]; then
+   create.result 1 "private.odocker.workspaces.merge requires <stage> <root>"
+   return $(result)
+ fi
+ # every top-level folder exists here, an empty one too
+ for dir in "$stage"/*/ "$stage"/.[!.]*/; do
+   [ -d "$dir" ] || continue
+   dir="${dir%/}"; mkdir -p "$root/${dir##*/}" || failed="$failed ${dir##*/}"
+ done
+ while IFS= read -r unit <&3; do
+   # A symlink stays a symlink: the server tree has ten pointing outside it
+   # (minimalLinux/eamd -> the server's own EAMD.ucp), dangling on any other host; cp
+   # without -P followed them and failed (lab 2026-10-19). Compared by target.
+   if [ ! -e "$root/$unit" ] && [ ! -L "$root/$unit" ]; then
+     if [ -d "$stage/$unit" ] && [ ! -L "$stage/$unit" ]; then
+       mkdir -p "$root/$unit" && private.this.folder.entries.copy "$stage/$unit" "$root/$unit" >/dev/null
+     else
+       cp -Pp "$stage/$unit" "$root/$unit"
+     fi && { added=$((added + 1)); info.log "added $unit"; } || failed="$failed $unit"
+     continue
+   fi
+   same=yes
+   if [ -d "$stage/$unit" ] && [ ! -L "$stage/$unit" ]; then
+     while IFS= read -r f; do
+       private.odocker.workspaces.entry.same "$stage/$unit/$f" "$root/$unit/$f" || { same=no; break; }
+     done < <( cd "$stage/$unit" && find . ! -type d )
+   else
+     private.odocker.workspaces.entry.same "$stage/$unit" "$root/$unit" || same=no
+   fi
+   if [ "$same" = yes ]; then
+     unchanged=$((unchanged + 1))
+     continue
+   fi
+   answer="$(private.odocker.workspaces.merge.answer.get "$unit" "$source")"
+   if [ "$answer" = y ]; then
+     if [ -d "$stage/$unit" ] && [ ! -L "$stage/$unit" ]; then
+       private.this.folder.entries.copy "$stage/$unit" "$root/$unit" >/dev/null
+     else
+       rm -f "$root/$unit" && cp -Pp "$stage/$unit" "$root/$unit"
+     fi && { overwritten=$((overwritten + 1)); info.log "overwritten $unit"; } || failed="$failed $unit"
+   else
+     kept=$((kept + 1)); keptList="${keptList:+$keptList, }$unit"
+   fi
+ done 3< <( cd "$stage" && { find . -mindepth 1 -maxdepth 1 -type f; find . -mindepth 2 -maxdepth 2; } | sed 's|^\./||' | LC_ALL=C sort )
+ RESULT="$added added, $overwritten overwritten, $kept kept, $unchanged unchanged${keptList:+ — kept (differ): $keptList}"
+ if [ -n "$failed" ]; then
+   create.result 1 "$RESULT — not copied:$failed"
+ else
+   create.result 0 "$RESULT"
+ fi
+ return $(result)
+}
+
+private.odocker.workspaces.merge.answer.get()     # <unit> <source> # echo y or n — the answer on the terminal to Overwrite <unit> (differs from <source>)? [y/N] — n without a terminal or for any other answer #
+{
+ # NO create.result — a getter consumed as $(...); the question goes to
+ # stderr, the terminal. Without a terminal on stdin it is n: a script or a
+ # test never overwrites (T-WS-SEED-MERGE).
+ local unit="$1" source="$2" reply=""
+ if [ ! -t 0 ]; then
+   echo n
+   return 0
+ fi
+ read -r -p "Overwrite $unit (differs from $source)? [y/N] " reply
+ case "$reply" in (y|Y|yes|Yes|YES) echo y ;; (*) echo n ;; esac
+}
+
+private.odocker.workspaces.entry.same()     # <sourceEntry> <localEntry> # rc 0 when <localEntry> is the same as <sourceEntry> — a symlink by its target, a file by its bytes — rc 1 when it differs or is missing #
+{
+ # A predicate (rc only, no create.result), called once per file of a unit.
+ # A symlink is compared by where it points: cmp follows it and fails on the
+ # dangling ones the server tree has (T-WS-SEED-MERGE).
+ local source="$1" here="$2"
+ if [ -L "$source" ]; then
+   [ -L "$here" ] && [ "$(readlink "$source")" = "$(readlink "$here")" ]
+   return
+ fi
+ [ ! -L "$here" ] && cmp -s "$source" "$here"
+}
+
+private.odocker.workspaces.push.filter()     #  # pass on the paths of stdin that workspace.push may send — no .claude, .backup.env, *.bak and nothing of old/ #
+{
+ # A filter on stdin, no create.result. An agent folder, the backup settings
+ # of this computer, editor backups and the old/ family belong here only
+ # (T-WS-PUSH-SKIPS).
+ grep -vE '^old(/|$)|(^|/)\.claude(/|$)|(^|/)\.backup\.env$|\.bak$'
+}
+
+private.odocker.workspaces.push.image.get()     # <root> <image> # echo the entry of <root> that <image> names — a folder (nakedUbuntu/24.04), a family (nakedUbuntu) or the image name of a workspace (naked_ubuntu_24_04) — rc 1 when it names none, leaves the root or only names what push never sends #
+{
+ # NO create.result — a getter consumed as $(...). A folder or family is
+ # taken as written (a trailing / dropped), an image name through the one
+ # tag rule odocker builds with (private.odocker.image.resolve.from.workspace,
+ # T-WS-PUSH-IMAGE).
+ local root="$1" image="${2%/}" w
+ case "$image" in (""|/*|..|../*|*/..|*/../*) return 1 ;; esac
+ if [ -e "$root/$image" ] || [ -L "$root/$image" ]; then
+   [ -n "$(printf '%s\n' "$image" | private.odocker.workspaces.push.filter)" ] || return 1
+   echo "$image"
+   return 0
+ fi
+ while IFS= read -r w; do
+   [ "$(private.odocker.image.resolve.from.workspace "$w")" = "$image" ] || continue
+   [ -n "$(printf '%s\n' "$w" | private.odocker.workspaces.push.filter)" ] || return 1
+   echo "$w"
+   return 0
+ done < <(ODOCKER_WORKSPACES="$root" private.odocker.workspace.list)
+ return 1
+}
+
+private.odocker.workspaces.push.select()     # <?entry> # pass on the units of stdin that lie in <entry> — the entry itself or below it; all of them without <entry> #
+{
+ # A filter on stdin, no create.result (T-WS-PUSH-IMAGE).
+ if [ -z "$1" ]; then
+   cat
+   return 0
+ fi
+ awk -v s="$1" '$0 == s || index($0, s "/") == 1'
+}
+
+private.odocker.workspaces.push.files.get()     # <root> <unit> # echo every path of <unit> under <root> that workspace.push sends, relative to <root> — the unit itself for a file or a symlink #
+{
+ # NO create.result — a getter consumed by a while read; one path per line.
+ local root="$1" unit="$2"
+ if [ -d "$root/$unit" ] && [ ! -L "$root/$unit" ]; then
+   ( cd "$root" && find "$unit" ! -type d )
+ else
+   echo "$unit"
+ fi | private.odocker.workspaces.push.filter
+}
+
 
 ### new.method
 
@@ -28,6 +1267,19 @@ private.odocker.container.list.all() {
   docker ps -a --format '{{.Names}}' 2>/dev/null
 }
 
+private.odocker.container.list.findable() {
+  # Containers whose backing image has a dockerfile.path label, i.e. the
+  # containers for which odocker.dockerfile.find would resolve via Tier 1.
+  # Runs one `docker ps --filter ancestor=<img>` per findable image —
+  # O(|findable images|) docker calls, each very fast, typically <500ms
+  # total. Unfindable containers stay typeable; they just aren't
+  # suggested.
+  local img
+  for img in $(private.odocker.image.list.findable); do
+    docker ps -a --filter "ancestor=$img" --format '{{.Names}}' 2>/dev/null
+  done
+}
+
 private.odocker.container.ports() {
   docker inspect --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{.HostPort}}->{{$p}} {{end}}{{end}}' "$1" 2>/dev/null
 }
@@ -36,20 +1288,12 @@ private.odocker.container.name() {
   docker inspect --format '{{.Name}}' "$1" 2>/dev/null | sed 's|^/||'
 }
 
-private.odocker.ensure.socket.access() {
-  local socket="/var/run/docker.sock"
-  [ -e "$socket" ] || return 0
-  # Fix socket group if not owned by docker group
-  local socketGroup
-  socketGroup=$(stat -c "%G" "$socket" 2>/dev/null || stat -f "%Sg" "$socket" 2>/dev/null)
-  if [ "$socketGroup" != "docker" ]; then
-    echo "Docker socket has wrong group ($socketGroup instead of docker) — fixing with sudo..."
-    sudo chgrp docker "$socket"
-  fi
-}
-
 private.odocker.docker.socket.opt() {
-  private.odocker.ensure.socket.access
+  # The source of a bind mount is resolved by the Docker daemon on its own
+  # host (or colima's VM), where the socket is /var/run/docker.sock whatever
+  # path this client reaches it by — another path made Docker mount an empty
+  # new directory (T-ODOCKER-SOCKET-NEVER-CHANGED). The socket itself is never
+  # changed — in a container it is the HOST's.
   echo "-v /var/run/docker.sock:/var/run/docker.sock"
 }
 
@@ -61,8 +1305,19 @@ private.odocker.port.offset() {
     *[!0-9]*) echo "0"; return ;;
   esac
   if [ "$value" -ge 1024 ]; then
-    # Looks like an SSH port — derive offset (can be negative)
-    echo $((value - 8022))
+    # Looks like an SSH port — derive offset (e.g. 9022 → 1000).
+    local offset=$((value - 8022))
+    # Values in [1024, 8022) produce a negative offset that would push
+    # every mapped port below 1 (e.g. 3000 → offset -5022 → port 5001
+    # becomes -21). That's almost certainly not the caller's intent —
+    # they meant the value as a direct offset. Fall back to offset-mode
+    # in that case, so `odocker container.run.sshd <img> <name> 3000` does the
+    # obvious thing (SSH on 22+3000 = 11022) instead of erroring.
+    if [ $((5001 + offset)) -lt 1 ]; then
+      echo "$value"
+    else
+      echo "$offset"
+    fi
   else
     # Treat as offset directly
     echo "$value"
@@ -71,6 +1326,17 @@ private.odocker.port.offset() {
 
 private.odocker.image.list() {
   docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>'
+}
+
+private.odocker.image.list.findable() {
+  # Images file.find can resolve to a Dockerfile via Tier 1 (label).
+  # These are exactly the images odocker.workspace.build produced (it adds the
+  # dockerfile.path label — see odocker.workspace.build). Images
+  # pulled from a registry or built with plain `docker build` have no
+  # such label and are intentionally NOT suggested for `file.find` —
+  # they're still typeable, so users can look them up to see the
+  # Tier-4 "NOT FOUND + next steps" explanation.
+  docker images --filter "label=dockerfile.path" --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>'
 }
 
 private.odocker.workspace.list() {
@@ -96,25 +1362,130 @@ private.odocker.image.resolve.from.workspace() {
 # WORKSPACE MANAGEMENT
 # ─────────────────────────────────────────────────────────────────────────────
 
-odocker.workspace.get() # # show current Docker workspaces directory
+odocker.workspace.get() # <?path:$ODOCKER_WORKSPACES> # report the Docker workspaces root and whether it is usable; with a path, report whether that one would be
 {
-  console.log "${ODOCKER_WORKSPACES:-not set}"
-}
+  # A REPORTER. It never sets, never persists, never creates — workspace.set
+  # and workspace.init do that.
+  #
+  # It used to declare no parameters and SILENTLY DISCARD one: $1, $@, $* and
+  # shift appeared nowhere in the body, so `odocker workspace.get /some/path`
+  # echoed the OLD value and exited 0. And it never checked the root existed,
+  # so it happily reported a directory that was not there while
+  # workspace.list and build failed with "DockerWorkspaces not found"
+  # (odocker.workspace.list below) — the reporter and the consumers disagreed.
+  local path="$1"
+  local subject="current"
+  if [ -n "$1" ]; then
+    subject="candidate"
+    shift
+    # Canonicalise ONLY when it exists. this.absolutePath cd's to the dirname
+    # and silently falls back to $PWD when that fails, so
+    # canonicalising a path that is not there would answer with a DIFFERENT
+    # path. workspace.set gets away with calling it unconditionally because it
+    # checks -d first.
+    if [ -d "$path" ]; then
+      this.absolutePath "$path"
+      path="$RESULT"
+    fi
+  else
+    path="$ODOCKER_WORKSPACES"
+  fi
 
-odocker.workspace.set() # <path> # set Docker workspaces directory
+  # Plain echo, never console.log: the value IS this method's output, so it has
+  # to survive any LOG_LEVEL. console.log prints only at LOG_LEVEL>=3, which
+  # made `odocker workspace.get` silent on the common LOG_LEVEL=1 setup.
+  echo "${path:-not set}"
+  if [ "$subject" = "current" ] && [ -f "$CONFIG_PATH/odocker.env" ]; then
+    info.log "(persisted in: \$CONFIG_PATH/odocker.env)"
+  fi
+
+  if [ -z "$path" ]; then
+    error.log "odocker.workspace.get: no workspaces root is set — create one with 'odocker workspace.init'"
+    echo "INVALID: no workspaces root set"
+    create.result 1 "no workspaces root set" "$1"
+    return $(result)
+  fi
+  if [ ! -d "$path" ]; then
+    error.log "odocker.workspace.get: $path is not a directory — 'odocker workspace.build' and 'odocker workspace.list' will fail against it. Create it with 'odocker workspace.init $path'"
+    echo "INVALID: not a directory: $path"
+    create.result 1 "not a directory: $path" "$1"
+    return $(result)
+  fi
+  create.result 0 "$path" "$1"
+  return $(result)
+}
+odocker.workspace.get.completion.path() { compgen -d "$1"; }
+
+odocker.workspace.set() # <?path:$(oo mode.base.get)/../DockerWorkspaces> # set Docker workspaces directory for every user of this host (shared $CONFIG_PATH/odocker.env, persisted there)
 {
   local path="$1"
+  # No arg → fall back to the default beside the Once.sh components base
+  # (private.odocker.workspaces.default.get). Users who just want "reset to
+  # default" call `odocker workspace.set` with no args.
   if [ -z "$path" ]; then
-    echo "Usage: odocker workspace.set <path>"
-    return 1
+    if ! path=$(private.odocker.workspaces.default.get); then
+      error.log "odocker.workspace.set: no Once.sh components base (oo mode.base.get) — give the path explicitly"
+      create.result 4 "no default path"
+      return $(result)
+    fi
+    info.log "No path given — using default: $path"
   fi
   if [ ! -d "$path" ]; then
     error.log "Directory not found: $path"
-    return 1
+    create.result 1 "Directory not found: $path"
+    return $(result)
   fi
-  ODOCKER_WORKSPACES="$path"
-  config set ODOCKER_WORKSPACES "$path"
+
+  # Canonicalize: a relative path (e.g. "./workspaces") would otherwise be
+  # stored verbatim and mis-resolve from the cwd of future shell sessions.
+  # Uses the oosh primitive — see this.absolutePath in this.
+  this.absolutePath "$path"
+  path="$RESULT"
+
+  # $CONFIG_PATH is the SHARED config: a different root replaces it for every
+  # user of this host. The old value is read from the file in a subshell (pure
+  # data), not from the env var, which may already be exported.
+  local old
+  old=$( unset ODOCKER_WORKSPACES; . "$CONFIG_PATH/odocker.env" 2>/dev/null; echo "$ODOCKER_WORKSPACES" )
+  if [ -n "$old" ] && [ "$old" != "$path" ]; then
+    warn.log "odocker.workspace.set: replacing the Docker workspaces root for every user of this host: $old → $path"
+  fi
+
+  export ODOCKER_WORKSPACES="$path"
+
+  # Persist via the idiomatic per-script env file pattern (mirrors log.env
+  # and oosh.env — see `config save log LOG` in log). `config` is invoked
+  # as a script so each call runs in its own subshell; no need to source
+  # the full config library into odocker just for three calls. The export
+  # above is what lets the subshell see ODOCKER_WORKSPACES.
+  #   - `config save odocker ODOCKER` → writes $CONFIG_PATH/odocker.env
+  #     with every ODOCKER_* variable.
+  #   - `config add odocker`         → appends `source …/odocker.env` to
+  #     user.env so every shell picks it up at startup (idempotent; grep
+  #     guard avoids redundant entries even though config.clean dedups).
+  #   - `config unset ODOCKER_WORKSPACES` → removes any pre-existing key
+  #     from user.env (migration from the old `config set` behaviour so
+  #     odocker.env is the single source of truth — no dead keys).
+  # Its answer is the save's and the chain line's: it ended with an info.log,
+  # rc 0 also when the save failed, and the install and oo update reported
+  # success without an odocker.env (T-WS-SET-SAVE-FAILS). The file is read
+  # back too: config save answers 0 when its redirect into the file fails.
+  local line
+  line=$(private.this.env.export.line.get ODOCKER_WORKSPACES "$path")
+  if ! config save odocker ODOCKER || ! grep -qxF "$line" "$CONFIG_PATH/odocker.env" 2>/dev/null; then
+    create.result 1 "could not save $CONFIG_PATH/odocker.env (config save odocker ODOCKER)"; error.log "$RESULT"
+    return $(result)
+  fi
+  if ! private.odocker.env.chained && ! config add odocker; then
+    create.result 1 "saved $CONFIG_PATH/odocker.env, but could not chain it in user.env (config add odocker)"; error.log "$RESULT"
+    return $(result)
+  fi
+  config unset ODOCKER_WORKSPACES || warn.log "odocker.workspace.set: could not remove the legacy ODOCKER_WORKSPACES from user.env (config unset)"
+
   success.log "Workspace directory set to: $path"
+  info.log   "  persisted in: \$CONFIG_PATH/odocker.env"
+  create.result 0 "$path"
+  return $(result)
 }
 odocker.workspace.set.completion.path() { compgen -d "$1"; }
 
@@ -148,7 +1519,7 @@ odocker.workspace.list() # # list all Dockerfile workspaces and their build stat
 # CONTAINER INSPECTION
 # ─────────────────────────────────────────────────────────────────────────────
 
-odocker.ps() # # list running containers
+odocker.container.list.running() # # list running containers
 {
   {
     printf "CONTAINER ID\tNAMES\tIMAGE\tSTATUS\tPORTS\n"
@@ -160,17 +1531,7 @@ odocker.ps() # # list running containers
   } | column -t -s $'\t'
 }
 
-odocker.list.running() # # list running containers
-{
-  odocker.ps "$@"
-}
-
-odocker.list() # # list images
-{
-  docker images --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}'
-}
-
-odocker.container.list() # # list all containers
+odocker.container.list.all() # # list all containers
 {
   {
     printf "CONTAINER ID\tNAMES\tIMAGE\tSTATUS\tPORTS\n"
@@ -212,13 +1573,13 @@ private.odocker.resolve.image() {
   return 1
 }
 
-odocker.file.find() # <containerOrImage> # find Dockerfile that built a container or image
+odocker.dockerfile.find() # <?containerOrImage> # find Dockerfile that built a container or image; with no arg, lists all containers + images as a discovery aid
 {
   local input="$1"
   if [ -z "$input" ]; then
-    echo "Usage: odocker file.find <containerOrImage>"
+    echo "Usage: odocker dockerfile.find <containerOrImage>"
     echo ""
-    odocker.container.list
+    odocker.container.list.all
     echo ""
     odocker.image.list
     return 0
@@ -291,26 +1652,52 @@ odocker.file.find() # <containerOrImage> # find Dockerfile that built a containe
     done
   fi
 
-  # --- Tier 4: History reconstruct ---
+  # --- Tier 4: genuine miss — be honest and helpful ---
+  # All three location strategies above have failed. Rather than dumping
+  # `docker image history` as if it were a "reconstruct manually" Dockerfile
+  # (no FROM, base-image metadata interleaved, not valid syntax — the
+  # label misleads more than it informs), explain what we tried, what the
+  # likely origin is, and what the user can do next.
   echo "Image: $image"
   echo "Dockerfile: NOT FOUND"
-  echo "Build history (reconstruct manually):"
+  echo
+  echo "Tried:"
+  echo "  [1] dockerfile.path / dockerfile.dir labels — absent"
+  echo "  [2] docker-compose project working_dir label  — absent"
+  echo "  [3] workspace glob under \$ODOCKER_WORKSPACES — no match"
+  echo
+  echo "Likely origins:"
+  echo "  - pulled from a registry (no Dockerfile exists locally)"
+  echo "  - built with plain 'docker build' (no discovery labels were added)"
+  echo
+  echo "Next steps:"
+  echo "  - if you have the source dir, rebuild with 'odocker workspace.build <workspace>'"
+  echo "    which adds dockerfile.path/dir labels so file.find hits Tier 1 next time"
+  echo "  - if this came from a registry, 'docker inspect $image' may have hints"
+  echo
+  echo "Raw build history (NOT a valid Dockerfile — no FROM, base-image"
+  echo "metadata is mixed in; shown for expert inspection only):"
   docker image history --no-trunc --format '  {{.CreatedBy}}' "$image" 2>/dev/null \
     | sed 's|/bin/sh -c #(nop)  ||g; s|/bin/sh -c ||g' \
     | tac
   RESULT=""
   return 1
 }
-odocker.file.find.completion.containerOrImage() {
-  private.odocker.container.list.all
-  private.odocker.image.list
+odocker.dockerfile.find.completion.containerOrImage() {
+  # Suggest only things file.find can resolve to a Dockerfile. Unfindable
+  # items stay typeable (a user who wants to see why ubuntu:24.04 isn't
+  # findable can still type it and get the Tier-4 "NOT FOUND + next
+  # steps" explanation) — we just stop putting them in the tab-complete
+  # surface, where their presence was actively misleading.
+  private.odocker.image.list.findable
+  private.odocker.container.list.findable
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
 # BUILD & RUN
 # ─────────────────────────────────────────────────────────────────────────────
 
-odocker.build.all() # # build all workspaces that have a Dockerfile
+odocker.workspace.build.all() # # build all workspaces that have a Dockerfile
 {
   local base="$ODOCKER_WORKSPACES"
   if [ ! -d "$base" ]; then
@@ -325,7 +1712,7 @@ odocker.build.all() # # build all workspaces that have a Dockerfile
     wsPath="${wsPath#$base/}"
     total=$((total + 1))
     console.log "--- Building $wsPath ($total) ---"
-    if odocker.build "$wsPath"; then
+    if odocker.workspace.build "$wsPath"; then
       ok=$((ok + 1))
     else
       fail=$((fail + 1))
@@ -337,16 +1724,98 @@ odocker.build.all() # # build all workspaces that have a Dockerfile
   [ $fail -eq 0 ]
 }
 
-odocker.build.completion.workspace() {
-  private.odocker.workspace.list
+# odocker.build.completion.workspace() {
+#   private.odocker.workspace.list
+# }
+
+private.odocker.terminal.is()     #  # rc 0 when a person can answer here — stdin is a terminal #
+{
+  # A predicate (rc only): only then may security unlock-keychain ask the
+  # password (T-ODOCKER-KEYCHAIN-UNLOCK replaces it).
+  [ -t 0 ]
 }
 
-odocker.build() # <workspace> # build image from DockerWorkspaces directory
+private.odocker.docker.config.keyless()     # <dir> # make <dir> a docker config that never asks the macOS keychain: the real config.json with credsStore "" and an empty Docker Hub entry in auths, and links to its contexts, cli-plugins and buildx #
 {
-  private.odocker.ensure.socket.access
+  # Proven on the Mac Studio over ssh (2026-10-22): without a credsStore, or
+  # with an empty one, Docker Desktop's CLI still asked the keychain; with an
+  # empty https://index.docker.io/v1/ entry in auths as well it pulled
+  # anonymously — Docker Hub and ghcr.io alike (T-ODOCKER-KEYCHAIN-AVOID).
+  local dir="$1" src="${DOCKER_CONFIG:-$HOME/.docker}" d context
+  mkdir -p "$dir" || return 1
+  if [ -f "$src/config.json" ] && command -v jq >/dev/null 2>&1; then
+    jq '.credsStore = "" | del(.credHelpers) | .auths = ((.auths // {}) | .["https://index.docker.io/v1/"] = (.["https://index.docker.io/v1/"] // {}))' \
+      "$src/config.json" > "$dir/config.json" 2>/dev/null || return 1
+  else
+    context=$(sed -n 's/.*"currentContext"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$src/config.json" 2>/dev/null | head -1)
+    printf '{\n  "auths": {\n    "https://index.docker.io/v1/": {}\n  },\n  "credsStore": "",\n  "currentContext": "%s"\n}\n' "${context:-default}" > "$dir/config.json" || return 1
+  fi
+  for d in contexts cli-plugins buildx; do
+    [ -e "$src/$d" ] && ln -s "$src/$d" "$dir/$d"
+  done
+  return 0
+}
+
+private.odocker.docker.registry()     # <docker args...> # run docker <args> — on macOS a call the locked keychain refused (an ssh session) runs again with a docker config without the keychain, and when that still lacks credentials, after security unlock-keychain on a terminal; rc of the last call, RESULT on a refusal #
+{
+  # Docker Desktop asks the login keychain on every registry access, which an
+  # ssh session cannot unlock: odocker workspace.build nakedUbuntu/26.04.root failed on
+  # the Mac Studio (2026-10-22). User decision: act only after that error —
+  # first without the keychain (public images, no password), only a private
+  # image needs the unlock, typed by the user. The output is shown as always
+  # and read afterwards (T-ODOCKER-KEYCHAIN-AVOID, -UNLOCK, -ONLY-MAC).
+  # Off macOS nothing is read: docker keeps its terminal (the build progress
+  # display) exactly as before.
+  local temp rc keychain="$HOME/Library/Keychains/login.keychain-db"
+  case "${OOSH_OS:-$(uname -s)}" in (darwin*|Darwin) ;; (*) docker "$@"; return ;; esac
+  if ! temp="$(private.this.temp.dir.get dockerregistry)"; then
+    docker "$@"
+    return
+  fi
+  { docker "$@" 2>&1 1>&3 3>&- | tee "$temp/first.log" >&2; } 3>&1
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" -eq 0 ] || ! grep -qE 'keychain cannot be accessed|error getting credentials' "$temp/first.log"; then
+    rm -rf "$temp"
+    return "$rc"
+  fi
+  important.log "the macOS keychain is locked (ssh session) — again without it, as for public images"
+  if private.odocker.docker.config.keyless "$temp/config"; then
+    { DOCKER_CONFIG="$temp/config" docker "$@" 2>&1 1>&3 3>&- | tee "$temp/second.log" >&2; } 3>&1
+    rc=${PIPESTATUS[0]}
+    if [ "$rc" -eq 0 ] || ! grep -qiE 'pull access denied|unauthorized|authentication required|requested access to the resource is denied|keychain cannot be accessed' "$temp/second.log"; then
+      rm -rf "$temp"
+      return "$rc"
+    fi
+  fi
+  rm -rf "$temp"
+  if ! private.odocker.terminal.is; then
+    create.result 1 "docker needs your credentials from the locked macOS keychain — run: security unlock-keychain ~/Library/Keychains/login.keychain-db, then again"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  important.log "this image needs your credentials: unlocking the macOS keychain — type your Mac password"
+  if ! security unlock-keychain "$keychain"; then
+    create.result 1 "the macOS keychain was not unlocked — docker could not log in"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  docker "$@"
+}
+
+private.odocker.image.local.ensure()     # <image> # rc 0 when <image> is here — pulled through private.odocker.docker.registry when it is not; a local image is never pulled #
+{
+  # odocker container.run is interactive (-it bash): its output cannot be read for the
+  # keychain text, so a missing image comes first, through the helper
+  # (T-ODOCKER-IMAGE-LOCAL-ENSURE).
+  docker image inspect "$1" >/dev/null 2>&1 && return 0
+  private.odocker.docker.registry pull "$1"
+}
+
+odocker.workspace.build() # <workspace> # build image from DockerWorkspaces directory
+{
   local workspace="$1"
   if [ -z "$workspace" ]; then
-    echo "Usage: odocker build <workspace>"
+    echo "Usage: odocker workspace.build <workspace>"
     echo ""
     odocker.workspace.list
     return 1
@@ -365,7 +1834,7 @@ odocker.build() # <workspace> # build image from DockerWorkspaces directory
   dockerfilePath=$(cd "$workspaceDir" && pwd -P)/Dockerfile
 
   console.log "Building image: $imageTag from $workspaceDir"
-  docker build \
+  private.odocker.docker.registry build \
     --label "dockerfile.path=$dockerfilePath" \
     --label "dockerfile.dir=$(dirname "$dockerfilePath")" \
     -t "$imageTag" "$workspaceDir"
@@ -379,32 +1848,45 @@ odocker.build() # <workspace> # build image from DockerWorkspaces directory
   return $rc
 }
 
-odocker.run() # <image> <?name> <?docker> # run container from image
+odocker.container.run() # <image> <?name> <?withDocker:no> # run container from image; withDocker=docker mounts the host Docker socket
 {
   local image="$1"
   if [ -z "$image" ]; then
-    echo "Usage: odocker run <image> <?name> <?docker>"
+    echo "Usage: odocker container.run <image> <?name> <?withDocker:no>"
     return 1
   fi
   shift
   local name="$1"
   shift 2>/dev/null
-  local dockerOpt=$(private.odocker.docker.socket.opt)
+  # `docker` is the old word; withDocker accepts it for compatibility.
+  local withDocker="$1"
+  local dockerOpt=""
+  if [ "$withDocker" = "docker" ] || [ "$withDocker" = "yes" ]; then
+    dockerOpt=$(private.odocker.docker.socket.opt)
+  fi
 
+  # A missing image first, through the keychain-aware helper: name.new below
+  # already creates a container of it (T-ODOCKER-IMAGE-LOCAL-ENSURE).
+  private.odocker.image.local.ensure "$image" || return $?
+  # Unnamed: odocker names it. Only --name: the host name stays the ID, the
+  # name reaches the container through the socket (T-ODOCKER-RUN-NO-HOSTNAME).
+  [ -n "$name" ] || name=$(private.odocker.container.name.new "$image")
   local nameOpt=""
   if [ -n "$name" ]; then
     nameOpt="--name $name"
   fi
+  local labelOpt="--label odocker=1"
+  [ -n "$name" ] && labelOpt="$labelOpt --label odocker.container=$name"
 
   console.log "Running image: $image"
-  docker run -it $nameOpt $dockerOpt "$image" bash
+  docker run -it $nameOpt $labelOpt $dockerOpt "$image" bash
 }
 
-odocker.run.sshd() # <image> <?name> <?portOrOffset:0> <?docker> # run container with port mappings (offset or SSH port, e.g. 1000 or 9022)
+odocker.container.run.sshd() # <image> <?name> <?portOrOffset:0> <?withDocker:no> # run container with port mappings (offset or SSH port, e.g. 1000 or 9022); withDocker=docker mounts the host Docker socket
 {
   local image="$1"
   if [ -z "$image" ]; then
-    echo "Usage: odocker run.sshd <image> <?name> <?portOrOffset:0> <?docker>"
+    echo "Usage: odocker container.run.sshd <image> <?name> <?portOrOffset:0> <?withDocker:no>"
     return 1
   fi
   shift
@@ -413,8 +1895,12 @@ odocker.run.sshd() # <image> <?name> <?portOrOffset:0> <?docker> # run container
   local portOffset=$(private.odocker.port.offset "$1")
   local sshPort=$((8022 + portOffset))
   shift 2>/dev/null
-  local dockerArg="$1"
-  local dockerOpt=$(private.odocker.docker.socket.opt)
+  # `docker` is the old word; withDocker accepts it for compatibility.
+  local withDocker="$1"
+  local dockerOpt=""
+  if [ "$withDocker" = "docker" ] || [ "$withDocker" = "yes" ]; then
+    dockerOpt=$(private.odocker.docker.socket.opt)
+  fi
 
   # Lowest default port is 5001; offset must not push any port below 1
   if [ $((5001 + portOffset)) -lt 1 ]; then
@@ -422,48 +1908,103 @@ odocker.run.sshd() # <image> <?name> <?portOrOffset:0> <?docker> # run container
     return 1
   fi
 
+  # A missing image first, through the keychain-aware helper: name.new below
+  # already creates a container of it (T-ODOCKER-IMAGE-LOCAL-ENSURE).
+  private.odocker.image.local.ensure "$image" || return $?
+  # Unnamed: odocker names it. Only --name: the host name stays the ID, the
+  # name reaches the container through the socket (T-ODOCKER-RUN-NO-HOSTNAME).
+  [ -n "$name" ] || name=$(private.odocker.container.name.new "$image")
   local nameOpt=""
   if [ -n "$name" ]; then
     nameOpt="--name $name"
   fi
+  local labelOpt="--label odocker=1"
+  [ -n "$name" ] && labelOpt="$labelOpt --label odocker.container=$name"
 
   console.log "Running image: $image with port mappings (offset: $portOffset)"
-  local cid
-  cid=$(docker run -d \
-    $nameOpt \
-    $dockerOpt \
-    -p $sshPort:22 \
-    -p $((8080 + portOffset)):8080 \
-    -p $((8443 + portOffset)):8443 \
-    -p $((5001 + portOffset)):5001 \
-    -p $((5002 + portOffset)):5002 \
-    -p $((5005 + portOffset)):5005 \
-    "$image")
-  local rc=$?
 
-  if [ $rc -eq 0 ]; then
-    local cname
-    cname=$(private.odocker.container.name "$cid")
-    success.log "Container $cname (${cid:0:12}) started (SSH: ssh -p $sshPort root@localhost)"
-    if [ "$dockerArg" = "docker" ]; then
-      odocker.install "$cname"
+  # Inner helper: build + execute the port-mapped `docker run -d` call.
+  # Passing "$1" when non-empty overrides the image's CMD — used for the
+  # keep-alive fallback path below. Declared inside this method so it
+  # doesn't pollute the top-level function table.
+  private.odocker.run.sshd.launch() {
+    local overrideCmd="$1"
+    docker run -d \
+      $nameOpt \
+      $labelOpt \
+      $dockerOpt \
+      -p $sshPort:22 \
+      -p $((8080 + portOffset)):8080 \
+      -p $((8443 + portOffset)):8443 \
+      -p $((5001 + portOffset)):5001 \
+      -p $((5002 + portOffset)):5002 \
+      -p $((5005 + portOffset)):5005 \
+      "$image" $overrideCmd
+  }
+
+  # First attempt: let the image's own ENTRYPOINT/CMD run. Happy path for
+  # naked_*_sshd workspace images and anything built to start sshd.
+  local cid
+  cid=$(private.odocker.run.sshd.launch)
+  local rc=$?
+  if [ $rc -ne 0 ]; then
+    error.log "docker run failed with exit code $rc"
+    return $rc
+  fi
+
+  # Verify the container is actually Up after a brief settle. `docker run
+  # -d` returns 0 once the container has been started, but a short-lived
+  # default CMD (e.g. ubuntu:24.04 → bash, which exits immediately without
+  # stdin) will already have died by the time we check. Detect and retry
+  # with an explicit keep-alive so the "SSH in a moment" promise is kept.
+  sleep 2
+  if ! docker ps -q --no-trunc --filter "id=$cid" | grep -q .; then
+    warn.log "Container exited immediately — image has no long-running default CMD. Retrying with keep-alive…"
+    docker rm -f "$cid" >/dev/null 2>&1
+
+    # Prefer `sshd -D -e` (daemon, foreground, log to stderr) so the SSH
+    # port mapping is actually useful. Fall back to `sleep infinity` only
+    # if sshd isn't installed in the image — and warn that SSH won't work
+    # in that case (user can still `docker exec` into the container).
+    local keepAlive
+    if docker run --rm --entrypoint /bin/sh "$image" -c 'command -v sshd' >/dev/null 2>&1; then
+      keepAlive="/usr/sbin/sshd -D -e"
+    else
+      keepAlive="sleep infinity"
+      warn.log "$image has no sshd installed — container will stay Up but 'ssh -p $sshPort' won't connect (use 'docker exec' or install openssh-server in the image)"
     fi
-  else
-    error.log "Run failed with exit code $rc"
+    cid=$(private.odocker.run.sshd.launch "$keepAlive")
+    rc=$?
+    if [ $rc -ne 0 ]; then
+      error.log "keep-alive retry failed (rc=$rc). Last logs:"
+      docker logs --tail 20 "$cid" 2>&1 | sed 's/^/  /'
+      return $rc
+    fi
+    sleep 1
+    if ! docker ps -q --no-trunc --filter "id=$cid" | grep -q .; then
+      error.log "container exited even with keep-alive CMD — inspect with 'docker logs $cid'"
+      return 1
+    fi
+  fi
+
+  local cname
+  cname=$(private.odocker.container.name "$cid")
+  success.log "Container $cname (${cid:0:12}) started (SSH: ssh -p $sshPort root@localhost)"
+  if [ "$withDocker" = "docker" ] || [ "$withDocker" = "yes" ]; then
+    odocker.container.docker.install "$cname"
   fi
   return $rc
 }
 
-odocker.rebuild.completion.workspace() {
+odocker.workspace.rebuild.completion.workspace() {
   private.odocker.workspace.list
 }
 
-odocker.rebuild() # <workspace> # remove old image and rebuild from Dockerfile
+odocker.workspace.rebuild() # <workspace> # remove old image and rebuild from Dockerfile
 {
-  private.odocker.ensure.socket.access
   local workspace="$1"
   if [ -z "$workspace" ]; then
-    echo "Usage: odocker rebuild <workspace>"
+    echo "Usage: odocker workspace.rebuild <workspace>"
     echo ""
     odocker.workspace.list
     return 1
@@ -477,23 +2018,26 @@ odocker.rebuild() # <workspace> # remove old image and rebuild from Dockerfile
     docker rmi -f "$imageTag" 2>/dev/null
   fi
 
-  odocker.build "$workspace"
+  odocker.workspace.build "$workspace"
 }
 
-odocker.reset() # <image> <?portOrOffset:0> <?docker> # stop container, remove it, clear host key, start fresh (offset or SSH port)
+odocker.container.reset() # <image> <?portOrOffset:0> <?withDocker:no> <?name> # stop container, remove it, clear host key, start fresh (offset or SSH port) — named <name>, else a random Docker name; as name and host name #
 {
-  private.odocker.ensure.socket.access
   local image="$1"
   if [ -z "$image" ]; then
-    echo "Usage: odocker reset <image> <?portOrOffset:0> <?docker>"
+    echo "Usage: odocker container.reset <image> <?portOrOffset:0> <?withDocker:no> <?name>"
     return 1
   fi
   shift
   local rawPortArg="${1:-0}"
   shift 2>/dev/null
   local dockerArg="$1"
+  shift 2>/dev/null
   local portOffset=$(private.odocker.port.offset "$rawPortArg")
   local sshPort=$((8022 + portOffset))
+  # A given name goes to the fresh container (and the old one with that name);
+  # none: run.sshd lets Docker pick a random one — as name and host name.
+  local name="$1"
 
   # Step 1: Stop and remove any container on the SSH port
   local containerId
@@ -511,27 +2055,377 @@ odocker.reset() # <image> <?portOrOffset:0> <?docker> # stop container, remove i
   fi
 
   # Also clean up by container name (stopped containers lose port bindings)
-  local containerName
-  containerName="$(echo "$image" | tr '/:' '_')_sshd"
-  docker rm -f "$containerName" 2>/dev/null
+  [ -n "$name" ] && docker rm -f "$name" 2>/dev/null
 
   # Step 2: Clear stale SSH host key
   ossh known.hosts.remove localhost "$sshPort"
 
   # Step 3: Start fresh container
   console.log "Starting fresh container from $image on port $sshPort..."
-  odocker.run.sshd "$image" "" "$rawPortArg" "$dockerArg"
+  odocker.container.run.sshd "$image" "$name" "$rawPortArg" "$dockerArg"
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A CONTAINER WITH SSH, READY TO USE
+# ─────────────────────────────────────────────────────────────────────────────
+# By hand it was five commands, plus ossh install (docs/odocker.md Quick
+# start). The steps are platform test's (sshpass for the first login, a
+# NOPASSWD sudo rule for the install), as building blocks both use
+# (T-ODOCKER-CONTAINER-SSH-*, T-PLATFORM-TEST-USES-CONTAINER-BLOCKS).
+
+private.odocker.image.sshd.is()     # <image> # rc 0 when <image> exposes 22/tcp, i.e. it starts sshd #
+{
+  docker image inspect -f '{{json .Config.ExposedPorts}}' "$1" 2>/dev/null | grep -q '"22/tcp"'
+}
+
+private.odocker.image.list.sshd()     #  # echo the local images that start sshd (expose 22/tcp), one per line #
+{
+  # NO create.result — a getter consumed as $(...) and by Tab.
+  local image
+  private.odocker.image.list | while IFS= read -r image; do
+    private.odocker.image.sshd.is "$image" && echo "$image"
+  done
+}
+
+private.odocker.port.user.get()     # <port> # echo the name of the container (running or stopped) that publishes <port>; nothing when none #
+{
+  # NO create.result — a getter consumed as $(...).
+  docker ps -a --filter "publish=$1" --format '{{.Names}}' 2>/dev/null | head -1
+}
+
+private.odocker.image.user.get()     # <image> <?user> # echo the user to log into <image> with: <user> when the image has it, else test when it has test, else root; nothing and rc 1 when a given <user> is not in the image #
+{
+  # NO create.result — a getter consumed as $(...). naked_ubuntu_26_04_root
+  # has only root: with test/test the first login failed ten times and a
+  # wrong Host stayed (T-ODOCKER-CONTAINER-SSH-START-USER). The image is asked
+  # once per user, without starting sshd.
+  local image="$1" user="$2"
+  private.odocker.image.user.has() { docker run --rm --entrypoint /bin/sh "$1" -c "id -u $2" >/dev/null 2>&1; }
+  if [ -n "$user" ]; then
+    private.odocker.image.user.has "$image" "$user" || return 1
+    echo "$user"
+  elif private.odocker.image.user.has "$image" test; then
+    echo test
+  else
+    echo root
+  fi
+}
+
+private.odocker.container.ssh.undo()     # <name> # remove the container <name> and its Host block again — a start that cannot log in leaves no half result #
+{
+  docker rm -f "$1" >/dev/null 2>&1
+  ossh config.delete "$1" >/dev/null 2>&1
+  return 0
+}
+
+private.odocker.container.ssh.port.get()     # <container> # echo the host port the ssh port 22 of <container> is published on; nothing when it has none #
+{
+  # NO create.result — a getter consumed as $(...). Read BEFORE the container
+  # goes, and from its config: `docker port` answers only while it RUNS, and
+  # container.remove comes after odocker container.stop — determined_brown kept its Host
+  # (2026-10-21, T-ODOCKER-CONTAINER-REMOVE-FORGETS-HOST).
+  docker inspect -f '{{with index .HostConfig.PortBindings "22/tcp"}}{{(index . 0).HostPort}}{{end}}' "$1" 2>/dev/null | head -1
+}
+
+private.odocker.container.ssh.host.is()     # <name> <port> # rc 0 when the Host <name> in ~/.ssh/config points at this computer on <port> (HostName localhost or 127.0.0.1, Port <port>) — the entry odocker container.ssh.start writes #
+{
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  awk -v h="Host $1" -v p="$2" '
+    $0 == h { inb = 1; next }
+    inb && /^Host / { inb = 0 }
+    inb && /^[[:space:]]*$/ { inb = 0 }
+    inb && tolower($1) == "hostname" && ($2 == "localhost" || $2 == "127.0.0.1") { isLocal = 1 }
+    inb && tolower($1) == "port" && $2 == p { port = 1 }
+    END { exit !(isLocal && port) }
+  ' "$HOME/.ssh/config" 2>/dev/null
+}
+
+private.odocker.container.ssh.forget()     # <container> <port> # remove the Host <container> and the host key of localhost:<port> that odocker container.ssh.start made — only when that Host points at localhost:<port>; a Host of that name pointing elsewhere is kept #
+{
+  # container.remove and prune left a Host behind for every container
+  # (T-ODOCKER-CONTAINER-REMOVE-FORGETS-HOST); a Host named like the
+  # container but pointing elsewhere is somebody's server
+  # (T-ODOCKER-CONTAINER-REMOVE-KEEPS-OTHER-HOST).
+  local name="$1" port="$2"
+  [ -n "$name" ] && [ -n "$port" ] || return 0
+  if ! private.odocker.container.ssh.host.is "$name" "$port"; then
+    grep -qx "Host $name" "$HOME/.ssh/config" 2>/dev/null \
+      && console.log "Host $name in ~/.ssh/config does not point at localhost:$port — kept"
+    return 0
+  fi
+  ossh config.delete "$name" >/dev/null 2>&1
+  ossh known.hosts.remove localhost "$port" >/dev/null 2>&1
+  console.log "Host $name removed from ~/.ssh/config"
+  return 0
+}
+
+private.odocker.ports.get()     # <offset> # echo the host ports odocker container.run.sshd publishes for <offset>, ssh first, one per line #
+{
+  # NO create.result — a getter consumed as $(...). The same six as
+  # private.odocker.run.sshd.launch: small offsets overlap in the 500x range
+  # (offset 3's 5002 is offset 4's 5001 — T-ODOCKER-CONTAINER-SSH-START-PORT-BUSY).
+  local o="${1:-0}" p
+  for p in 8022 8080 8443 5001 5002 5005; do echo $((p + o)); done
+}
+
+private.odocker.container.ssh.config()     # <name> <user> <port> # make <name> the Host for <user>@localhost:<port> in ~/.ssh/config — an older <name> block and the old host key of the port go first; rc 1 + RESULT naming the step that failed #
+{
+  local name="$1" user="$2" port="$3"
+  if [ -z "$name" ] || [ -z "$user" ] || [ -z "$port" ]; then
+    create.result 1 "private.odocker.container.ssh.config requires <name> <user> <port>"
+    return $(result)
+  fi
+  # A recreated container has a new host key, and config.save.last refuses a
+  # Host that is already there: both go first. Only a Host that is there is
+  # deleted — config.delete warns about a missing one on the terminal.
+  if grep -qx "Host $name" "$HOME/.ssh/config" 2>/dev/null; then
+    ossh config.delete "$name" >/dev/null 2>&1
+  fi
+  ossh known.hosts.remove localhost "$port" >/dev/null 2>&1
+  if ! ossh config.create "$name" "$user@localhost:$port" >/dev/null 2>&1; then
+    create.result 1 "ossh config.create $name $user@localhost:$port failed"
+    return $(result)
+  fi
+  if ! ossh config.save.last >/dev/null 2>&1; then
+    create.result 1 "ossh config.save.last failed for $name"
+    return $(result)
+  fi
+  create.result 0 "$name"
+  return $(result)
+}
+
+private.odocker.container.ssh.master()     # <name> <password> <?tries:10> # open the ssh ControlMaster to Host <name> with <password> (sshpass), retrying until sshd answers — ossh then asks no password; rc 1 + RESULT when it never answers #
+{
+  # sshd needs a moment after the container is Up; a fixed sleep failed a
+  # slow one (T-ODOCKER-CONTAINER-SSH-START-WAITS). `true` instead of -N -f:
+  # sshpass and a backgrounded ssh race (platform test).
+  local name="$1" password="$2" tries="${3:-10}" i socket
+  if [ -z "$name" ] || [ -z "$password" ]; then
+    create.result 1 "private.odocker.container.ssh.master requires <name> <password>"
+    return $(result)
+  fi
+  command -v sshpass >/dev/null 2>&1 || oo cmd sshpass >/dev/null 2>&1
+  if ! command -v sshpass >/dev/null 2>&1; then
+    create.result 1 "sshpass is missing — install it with: oo cmd sshpass"
+    return $(result)
+  fi
+  : ${OSSH_CONTROL_PATH:="$(private.ossh.control.path.get)"}
+  export OSSH_CONTROL_PATH
+  ossh connection.close "$name" >/dev/null 2>&1
+  socket=$(private.ossh.control.path.resolved.get "$name") && rm -f "$socket"
+  for i in $(seq 1 "$tries"); do
+    if SSHPASS="$password" sshpass -e ssh -o ControlMaster=yes -o ControlPath="$OSSH_CONTROL_PATH" \
+         -o ControlPersist=600 -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "$name" true >/dev/null 2>&1; then
+      create.result 0 "$name"
+      return $(result)
+    fi
+    sleep 2
+  done
+  create.result 1 "no ssh login to $name after $tries tries — is sshd up, is the password right?"
+  return $(result)
+}
+
+private.odocker.container.sudo.nopasswd()     # <name> <user> <password> # let <user> run sudo without a password in the container behind Host <name> — the install's sudo would ask; root needs none; rc 1 + RESULT when it cannot be set #
+{
+  local name="$1" user="$2" password="$3"
+  if [ -z "$name" ] || [ -z "$user" ]; then
+    create.result 1 "private.odocker.container.sudo.nopasswd requires <name> <user> <password>"
+    return $(result)
+  fi
+  if [ "$user" = root ]; then
+    create.result 0 "root needs no sudo rule"
+    return $(result)
+  fi
+  # Appended, so it is the last rule: it must win over %wheel on Alpine. The
+  # password goes on stdin: in argv ps sees it and a quote breaks the command.
+  local rule="$user ALL=(ALL) NOPASSWD: ALL"
+  if ! printf '%s\n' "$password" | ossh exec "$name" "sudo -S sh -c 'echo \"$rule\" >> /etc/sudoers'" >/dev/null 2>&1; then
+    create.result 1 "could not give $user sudo without a password on $name"
+    return $(result)
+  fi
+  create.result 0 "$user may sudo without a password on $name"
+  return $(result)
+}
+
+private.odocker.container.sshd.reload()     # <port> # re-exec the sshd of the container publishing <port> after an in-place openssh upgrade during the install; nothing when no container publishes it #
+{
+  # The in-container git install (init/oosh's prereq step, `dnf -y install
+  # git`) can upgrade openssh-server in place: AlmaLinux 9.8 shipped 9.9p1
+  # while the image bakes in 8.7p1. sshd re-execs /usr/sbin/sshd for every new
+  # connection, so once the binary on disk no longer matches the running
+  # master, every FRESH connection dies pre-banner. Re-exec it via docker, not
+  # ssh — ssh is what is broken. SIGHUP keeps the listener up. (Moved here
+  # from platform test, which uses it through private.platform.sshd.reload.)
+  local containerId
+  containerId=$(docker ps -q --filter "publish=$1" 2>/dev/null | head -1)
+  [ -z "$containerId" ] && return 0
+  console.log "Re-exec sshd on $containerId (pick up any in-place openssh upgrade)"
+  odocker.container.command.run "$containerId" '
+    pid=$(cat /run/sshd.pid 2>/dev/null || cat /var/run/sshd.pid 2>/dev/null)
+    [ -z "$pid" ] && pid=$(pidof sshd 2>/dev/null)
+    [ -n "$pid" ] && kill -HUP $pid
+  ' 2>/dev/null
+  sleep 1
+}
+
+odocker.container.ssh.start()     # <image> <?name> <?portOrOffset:0> <?user> <?password> # start a container of <image> with sshd and make it the Host <name> in ~/.ssh/config (<user>@localhost:8022+offset; without <user> test when the image has it, else root; the password defaults to the user) with your key pushed — then ossh login <name>, ossh install <name> or odocker container.enter <name>; an older container and Host of <name> are replaced, a port another container uses is refused #
+{
+  local image="$1" name="$2" offset port user password busy
+  if [ -z "$image" ]; then
+    create.result 1 "usage: odocker container.ssh.start <image> <?name> <?portOrOffset:0> <?user> <?password>"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  if ! private.odocker.image.sshd.is "$image"; then
+    create.result 1 "image $image has no sshd (22/tcp) — images that have one: $(private.odocker.image.list.sshd | tr '\n' ' ')"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  # The user the image has, before anything starts (T-ODOCKER-CONTAINER-SSH-START-USER).
+  if ! user=$(private.odocker.image.user.get "$image" "$4"); then
+    create.result 1 "image $image has no user $4 — without <user> it logs in as $(private.odocker.image.user.get "$image"), e.g.: odocker container.ssh.start $image ${2:-<name>} ${3:-0} $(private.odocker.image.user.get "$image")"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  password="${5:-$user}"
+  offset=$(private.odocker.port.offset "$3")
+  port=$((8022 + offset))
+  [ -n "$name" ] || name=$(private.odocker.container.name.new "$image")
+  if [ -z "$name" ]; then
+    create.result 1 "could not name a new container of $image"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  # Unlike odocker container.reset, nothing else is removed: another container on one of
+  # the six ports is named and left alone. The same <name> again is this one —
+  # replaced (T-ODOCKER-CONTAINER-SSH-START-PORT-BUSY).
+  local p
+  for p in $(private.odocker.ports.get "$offset"); do
+    busy=$(private.odocker.port.user.get "$p")
+    if [ -n "$busy" ] && [ "$busy" != "$name" ]; then
+      create.result 1 "port $p is used by container $busy — choose another <portOrOffset> (10 apart is safe), or remove it: odocker container.remove $busy"
+      error.log "$RESULT"
+      return $(result)
+    fi
+  done
+  docker rm -f "$name" >/dev/null 2>&1
+  if ! odocker.container.run.sshd "$image" "$name" "$offset" >/dev/null; then
+    # docker creates the container before its network can fail: no half one stays
+    docker rm -f "$name" >/dev/null 2>&1
+    create.result 1 "could not start a container of $image as $name"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  # From here on a failure removes the container and the Host again: no half
+  # result (happy_gould, 2026-10-21).
+  private.odocker.container.ssh.config "$name" "$user" "$port" || { error.log "$RESULT"; private.odocker.container.ssh.undo "$name"; return 1; }
+  private.odocker.container.ssh.master "$name" "$password" || { error.log "$RESULT"; private.odocker.container.ssh.undo "$name"; return 1; }
+  if ! ossh key.push "$name" >/dev/null 2>&1; then
+    create.result 1 "ossh key.push $name failed"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  success.log "$name is ready: ssh -p $port $user@localhost — now ossh login $name, ossh install $name or odocker container.enter $name"
+  create.result 0 "$name"
+  return $(result)
+}
+
+# odocker.container.ssh.start.completion.image() {
+#   # Only images that start sshd; the class-level image completion lists all.
+#   private.odocker.image.list.sshd
+# }
+
+odocker.container.oosh.install()     # <image> <?name> <?portOrOffset:0> <?user> <?password> # odocker container.ssh.start (the same user and password rule), then oosh for <user>: sudo without a password for it, ossh install <name> <user>, sshd re-exec — ossh login <name> lands in the oosh shell #
+{
+  local offset port user password name
+  odocker.container.ssh.start "$@" || return $(result)
+  name="$RESULT"
+  # the user container.ssh.start logged in with (it checked it)
+  user=$(private.odocker.image.user.get "$1" "$4") || user="$4"
+  password="${5:-$user}"
+  offset=$(private.odocker.port.offset "$3")
+  port=$((8022 + offset))
+  private.odocker.container.sudo.nopasswd "$name" "$user" "$password" || { error.log "$RESULT"; return $(result); }
+  if ! ossh install "$name" "$user"; then
+    create.result 1 "ossh install $name $user failed — see above"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  private.odocker.container.sshd.reload "$port"
+  # The master was opened before the install added <user> to dev: the next
+  # login gets the new groups only on a fresh connection.
+  ossh connection.close "$name" >/dev/null 2>&1
+  success.log "oosh is installed on $name — ossh login $name"
+  create.result 0 "$name"
+  return $(result)
+}
+
+# Kept (2026-10-23, the user): only images that start sshd — the command fails
+# on any other (T-ODOCKER-IMAGE-LIST-SSHD); bf1ebe5a had commented it out.
+odocker.container.oosh.install.completion.image() {
+  private.odocker.image.list.sshd
+}
+
+private.odocker.ssh.hosts.local.get()     #  # echo "<name> <port>" for every single-name Host in ~/.ssh/config that points at localhost or 127.0.0.1 with a Port, one per line #
+{
+  # NO create.result — a getter consumed as $(...). A wildcard or a Host line
+  # with several names is never one of ours.
+  # Each block is printed when the next Host line starts it, the last at END
+  # (no awk function: the audit forbids the function keyword in a script).
+  awk '
+    /^Host / {
+      if (name != "" && isLocal && port != "") print name, port
+      name = ""; isLocal = 0; port = ""
+      if (NF == 2 && $2 !~ /[*?!]/) name = $2
+      next
+    }
+    tolower($1) == "hostname" && ($2 == "localhost" || $2 == "127.0.0.1") { isLocal = 1 }
+    tolower($1) == "port" { port = $2 }
+    END { if (name != "" && isLocal && port != "") print name, port }
+  ' "$HOME/.ssh/config" 2>/dev/null
+}
+
+odocker.container.ssh.prune()     #  # remove the Hosts in ~/.ssh/config of containers that are gone: a Host pointing at localhost:<port> (not 22) where no container publishes <port> and none has its name — with its host key; every other Host stays; nothing happens when docker does not answer #
+{
+  # container.remove forgets the Host while the container exists; a plain
+  # docker rm, the platform test's cleanup or a docker restart do not
+  # (boxone, boxtwo, boxroot, 2026-10-21 — T-ODOCKER-CONTAINER-SSH-PRUNE).
+  local name port removed="" names
+  if ! docker info >/dev/null 2>&1; then
+    create.result 1 "docker does not answer — cannot tell which containers are gone, nothing removed"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  names=$(docker ps -a --format '{{.Names}}' 2>/dev/null)
+  while read -r name port; do
+    [ -n "$name" ] || continue
+    [ "$port" = 22 ] && continue
+    printf '%s\n' "$names" | grep -qx "$name" && continue
+    [ -n "$(docker ps -a --filter "publish=$port" --format '{{.Names}}' 2>/dev/null)" ] && continue
+    ossh config.delete "$name" >/dev/null 2>&1
+    ossh known.hosts.remove localhost "$port" >/dev/null 2>&1
+    console.log "Host $name (localhost:$port) removed — no container for it any more"
+    removed="$removed $name"
+  done <<EOF
+$(private.odocker.ssh.hosts.local.get)
+EOF
+  if [ -z "$removed" ]; then
+    create.result 0 "removed 0: every localhost Host has its container"
+  else
+    create.result 0 "removed $(printf '%s\n' $removed | grep -c .):$removed"
+  fi
+  return $(result)
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CONTAINER OPERATIONS
 # ─────────────────────────────────────────────────────────────────────────────
 
-odocker.exec() # <container> <?shell> # exec into running container
+odocker.container.exec() # <container> <?shell> # exec into running container
 {
   local container="$1"
   if [ -z "$container" ]; then
-    echo "Usage: odocker exec <container> <?shell>"
+    echo "Usage: odocker container.exec <container> <?shell>"
     return 1
   fi
   shift
@@ -547,16 +2441,52 @@ odocker.exec() # <container> <?shell> # exec into running container
   docker exec -it "$container" "$shell"
 }
 
-odocker.enter() # <container> <?shell:bash> # enter a running container
+odocker.container.enter() # <container> <?shell:bash> # enter a running container
 {
-  odocker.exec "$@"
+  odocker.container.exec "$@"
 }
 
-odocker.stop() # <container> # stop a running container
+odocker.container.command.run() # <container> <command...> # run a non-interactive command inside a running container (no TTY)
 {
   local container="$1"
   if [ -z "$container" ]; then
-    echo "Usage: odocker stop <container>"
+    error.log "Usage: odocker container.command.run <container> <command...>"
+    return 1
+  fi
+  shift
+  if [ -z "$1" ]; then
+    error.log "Usage: odocker container.command.run <container> <command...>"
+    return 1
+  fi
+  # No -it: callers are scripts/state machines, not humans. "$*" lets callers
+  # pass a full shell snippet as one argument; sh -c runs it inside the container.
+  docker exec "$container" sh -c "$*"
+}
+
+odocker.image.command.run() # <image> <command...> # run one command in a throwaway container of <image> (removed afterwards), its stdin passed in; rc is that of the command
+{
+  # The twin of odocker.container.command.run for an image instead of a running
+  # container: platform parse.check streams a tree in and runs bash -n with
+  # the image's bash (T-ODOCKER-IMAGE-COMMAND). -i, no -t: stdin, no terminal.
+  local image="$1"
+  if [ -z "$image" ] || [ -z "$2" ]; then
+    error.log "Usage: odocker image.command.run <image> <command...>"
+    return 1
+  fi
+  shift
+  private.odocker.image.local.ensure "$image" </dev/null >&2 || return $?
+  docker run --rm -i --entrypoint sh "$image" -c "$*"
+}
+odocker.container.command.run.completion.container() {
+  private.odocker.container.list.all
+}
+
+
+odocker.container.stop() # <container> # stop a running container
+{
+  local container="$1"
+  if [ -z "$container" ]; then
+    echo "Usage: odocker container.stop <container>"
     return 1
   fi
 
@@ -570,11 +2500,11 @@ odocker.stop() # <container> # stop a running container
   return $rc
 }
 
-odocker.log() # <container> <?lines:50> # show container logs
+odocker.container.log.show() # <container> <?lines:50> # show container logs
 {
   local container="$1"
   if [ -z "$container" ]; then
-    echo "Usage: odocker log <container> <?lines:50>"
+    echo "Usage: odocker container.log.show <container> <?lines:50>"
     return 1
   fi
   shift
@@ -582,49 +2512,63 @@ odocker.log() # <container> <?lines:50> # show container logs
 
   docker logs --tail "$lines" "$container"
 }
-odocker.log.completion.container() {
+odocker.container.log.show.completion.container() {
   private.odocker.container.list.all
 }
 
-odocker.rm() # <container> # remove a stopped container
+odocker.container.remove() # <container> # remove a stopped container, and the ssh Host odocker container.ssh.start made for it
 {
-  local container="$1"
+  local container="$1" sshPort
   if [ -z "$container" ]; then
-    echo "Usage: odocker rm <container>"
+    echo "Usage: odocker container.remove <container>"
     return 1
   fi
 
+  # The ssh port while the container still exists; its Host goes only after
+  # the rm worked (T-ODOCKER-CONTAINER-REMOVE-RUNNING-KEEPS-HOST).
+  sshPort=$(private.odocker.container.ssh.port.get "$container")
+  [ -n "$sshPort" ] && ossh connection.close "$container" >/dev/null 2>&1
   docker rm "$container"
   local rc=$?
   if [ $rc -eq 0 ]; then
     success.log "Container $container removed"
+    private.odocker.container.ssh.forget "$container" "$sshPort"
   else
-    error.log "Failed to remove $container (running? use odocker stop first)"
+    error.log "Failed to remove $container (running? use odocker container.stop first)"
   fi
   return $rc
 }
 
-odocker.rm.completion.container() {
+odocker.container.remove.completion.container() {
   private.odocker.container.list.all
 }
 
-odocker.create() # <image> <?name> # create container without starting
+
+odocker.container.create() # <image> <?name> # create container without starting
 {
   local image="$1"
   if [ -z "$image" ]; then
-    echo "Usage: odocker create <image> <?name>"
+    echo "Usage: odocker container.create <image> <?name>"
     return 1
   fi
   shift
   local name="$1"
 
+  # A missing image first, through the keychain-aware helper: name.new below
+  # already creates a container of it (T-ODOCKER-IMAGE-LOCAL-ENSURE).
+  private.odocker.image.local.ensure "$image" || return $?
+  # Unnamed: odocker names it. Only --name: the host name stays the ID, the
+  # name reaches the container through the socket (T-ODOCKER-RUN-NO-HOSTNAME).
+  [ -n "$name" ] || name=$(private.odocker.container.name.new "$image")
   local nameOpt=""
   if [ -n "$name" ]; then
     nameOpt="--name $name"
   fi
+  local labelOpt="--label odocker=1"
+  [ -n "$name" ] && labelOpt="$labelOpt --label odocker.container=$name"
 
   local cid
-  cid=$(docker create $nameOpt "$image")
+  cid=$(docker create $nameOpt $labelOpt "$image")
   local rc=$?
   if [ $rc -eq 0 ]; then
     local cname
@@ -636,11 +2580,11 @@ odocker.create() # <image> <?name> # create container without starting
   return $rc
 }
 
-odocker.rmi() # <image> # remove an image
+odocker.image.remove() # <image> # remove an image
 {
   local image="$1"
   if [ -z "$image" ]; then
-    echo "Usage: odocker rmi <image>"
+    echo "Usage: odocker image.remove <image>"
     return 1
   fi
 
@@ -654,13 +2598,17 @@ odocker.rmi() # <image> # remove an image
   return $rc
 }
 
-odocker.clone() # <container> <?portOrOffset:0> <?docker> # clone a container with its filesystem state onto different ports
+odocker.image.remove.completion.image() {
+  private.odocker.image.list
+}
+
+odocker.container.clone() # <container> <?portOrOffset:0> <?withDocker:no> # clone a container with its filesystem state onto different ports
 {
   local container="$1"
   if [ -z "$container" ]; then
-    echo "Usage: odocker clone <container> <?portOrOffset:0> <?docker>"
+    echo "Usage: odocker container.clone <container> <?portOrOffset:0> <?withDocker:no>"
     echo ""
-    odocker.container.list
+    odocker.container.list.all
     return 1
   fi
   shift
@@ -689,10 +2637,13 @@ odocker.clone() # <container> <?portOrOffset:0> <?docker> # clone a container wi
   local exposedPorts
   exposedPorts=$(docker inspect --format '{{json .Config.ExposedPorts}}' "$cloneImage" 2>/dev/null)
   if echo "$exposedPorts" | grep -q '"22/tcp"'; then
-    odocker.run.sshd "$cloneImage" "" "$rawPortArg" "$dockerArg"
+    odocker.container.run.sshd "$cloneImage" "" "$rawPortArg" "$dockerArg"
     rc=$?
   else
-    local dockerOpt=$(private.odocker.docker.socket.opt)
+    local dockerOpt=""
+    if [ "$dockerArg" = "docker" ] || [ "$dockerArg" = "yes" ]; then
+      dockerOpt=$(private.odocker.docker.socket.opt)
+    fi
     local cid
     cid=$(docker run -d $dockerOpt "$cloneImage")
     rc=$?
@@ -735,18 +2686,21 @@ odocker.clone() # <container> <?portOrOffset:0> <?docker> # clone a container wi
   fi
   return $rc
 }
-odocker.clone.completion.container() {
+# Kept (2026-10-23, the user): stopped containers too — clone is docker commit,
+# which works on them; bf1ebe5a had commented it out (the class-level
+# completion offers only running ones).
+odocker.container.clone.completion.container() {
   private.odocker.container.list.all
 }
 
-odocker.install() # <container> # install Docker CLI inside a running container
+odocker.container.docker.install() # <container> # install Docker CLI inside a running container
 {
   local container="$1"
   if [ -n "$1" ]; then
     shift
   else
     error.log "no container was specified"
-    echo "Usage: odocker install <container>"
+    echo "Usage: odocker container.docker.install <container>"
     return 1
   fi
 
@@ -770,73 +2724,31 @@ odocker.install() # <container> # install Docker CLI inside a running container
     return 1
   fi
 
-  # Detect OS via package manager and install Docker CLI
-  console.log "Installing Docker CLI in $container..."
-  local rc
-  if docker exec "$container" sh -c 'command -v apk' >/dev/null 2>&1; then
-    info.log "Detected Alpine (apk)"
-    docker exec "$container" apk add --no-cache docker-cli util-linux-misc
-    rc=$?
-  elif docker exec "$container" sh -c 'command -v apt-get' >/dev/null 2>&1; then
-    info.log "Detected Debian/Ubuntu (apt-get)"
-    docker exec "$container" sh -c 'apt-get update && apt-get install -y docker.io bsdextrautils'
-    rc=$?
-  elif docker exec "$container" sh -c 'command -v dnf' >/dev/null 2>&1; then
-    info.log "Detected RHEL/Alma/Fedora (dnf)"
-    docker exec "$container" sh -c 'dnf install -y yum-utils && dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo && dnf install -y docker-ce-cli'
-    rc=$?
-  elif docker exec "$container" sh -c 'command -v yum' >/dev/null 2>&1; then
-    info.log "Detected CentOS/older RHEL (yum)"
-    docker exec "$container" sh -c 'yum install -y yum-utils && yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo && yum install -y docker-ce-cli'
+  # One install for every container: with oosh there, the container installs
+  # and groups itself with the methods a started odocker uses —
+  # odocker prereqs.install, through the prelude. Without oosh, the raw path
+  # with the same package table and group rule (T-ODOCKER-INSTALL-OOSH, -RAW).
+  local rc prelude ooshDir
+  prelude=$(ossh.remote.prelude.get)
+  ooshDir=$(docker exec "$container" bash -c "$prelude"' echo "${OOSH_DIR:-$HOME/oosh}"' 2>/dev/null)
+  # An older oosh there has odocker but not prereqs.install: the raw path
+  # (T-ODOCKER-INSTALL-OOSH-OLD) — the container is asked for the method's line.
+  if [ -n "$ooshDir" ] && docker exec "$container" grep -q '^odocker\.prereqs\.install()' "$ooshDir/odocker" 2>/dev/null; then
+    console.log "Installing what odocker needs in $container: odocker prereqs.install there"
+    docker exec "$container" bash -c "$prelude $ooshDir/odocker prereqs.install"
     rc=$?
   else
-    error.log "Unsupported OS in $container: no known package manager found"
-    return 1
+    private.odocker.container.prereqs.install "$container"
+    rc=$?
   fi
-
-  if [ $rc -eq 0 ]; then
+  if [ "$rc" -eq 0 ]; then
     success.log "Docker CLI installed in $container"
-    # Grant non-root users access to the bind-mounted Docker socket.
-    # Strategy: find or create a group matching the socket's GID, then add users to it.
-    # Never chgrp the socket — it's bind-mounted from the host and changing it breaks host perms.
-    local socketGid
-    socketGid=$(docker exec "$container" stat -c "%g" /var/run/docker.sock 2>/dev/null)
-    if [ -z "$socketGid" ]; then
-      info.log "Docker socket not found in $container — skipping group setup"
-    else
-      # Find or create a group matching the socket's GID
-      local socketGroup
-      socketGroup=$(docker exec "$container" sh -c "getent group $socketGid 2>/dev/null | cut -d: -f1")
-      if [ -z "$socketGroup" ]; then
-        # No group with this GID — align existing docker group or create one
-        local existingGid
-        existingGid=$(docker exec "$container" sh -c "getent group docker 2>/dev/null | cut -d: -f3")
-        if [ -n "$existingGid" ] && [ "$existingGid" != "$socketGid" ]; then
-          # docker group exists with wrong GID — fix it
-          docker exec "$container" sh -c "groupmod -g $socketGid docker 2>/dev/null || { delgroup docker 2>/dev/null; addgroup -g $socketGid docker 2>/dev/null; }"
-        else
-          docker exec "$container" sh -c "groupadd -g $socketGid docker 2>/dev/null || addgroup -g $socketGid docker 2>/dev/null"
-        fi
-        socketGroup="docker"
-      fi
-      # Add all non-system users to the socket's group
-      local ooshDir
-      ooshDir=$(docker exec "$container" bash -c 'source ~/config/user.env 2>/dev/null; echo "$OOSH_DIR"' 2>/dev/null)
-      local u
-      for u in $(docker exec "$container" awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd); do
-        if [ -n "$ooshDir" ] && docker exec "$container" test -f "$ooshDir/user" 2>/dev/null; then
-          docker exec "$container" bash -c "source ~/config/user.env 2>/dev/null; LOG_LEVEL=0 \$OOSH_DIR/user group.add $socketGroup $u"
-        else
-          docker exec "$container" sh -c "usermod -aG $socketGroup $u 2>/dev/null || addgroup $u $socketGroup 2>/dev/null"
-        fi
-      done
-    fi
   else
     error.log "Docker CLI installation failed in $container (exit code: $rc)"
   fi
   return $rc
 }
-odocker.install.completion.container() {
+odocker.container.docker.install.completion.container() {
   private.odocker.container.list.running
 }
 
@@ -890,7 +2802,122 @@ private.odocker.compose.services() {
   fi
 }
 
-odocker.compose() # <?service> # show compose status or service details
+private.odocker.compose.package.get() #  # echo the Docker Compose package of this package manager, or nothing when it is unknown #
+{
+  case "${OOSH_PM%% *}" in
+    apt-get|dpkg) echo "docker-compose-plugin" ;;
+    dnf|yum)      echo "docker-compose-plugin" ;;
+    apk)          echo "docker-cli-compose" ;;
+    brew)         echo "docker-compose" ;;
+    *)            echo "" ;;
+  esac
+}
+
+private.odocker.compose.install() #  # install the Docker Compose plugin for this package manager and verify `docker compose version`; rc 1 naming why not #
+{
+  local pm pkg plugin
+  [ -n "$OOSH_PM" ] || OOSH_PM=$(oo pm.get 2>/dev/null </dev/null)
+  pm="${OOSH_PM%% *}"
+  pkg=$(private.odocker.compose.package.get)
+  if [ -z "$pkg" ]; then
+    create.result 1 "cannot install Docker Compose for package manager '$pm' — install the compose plugin manually"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  case "$pm" in
+    apt-get|dpkg|dnf|yum) private.odocker.docker.repo.add >/dev/null || warn.log "$RESULT" ;;
+  esac
+  console.log "Installing Docker Compose ($pkg)..."
+  # A command name no package installs: oo cmd then always reaches the package
+  # manager. Its own `command -v` cannot see a docker subcommand; the real
+  # verification is `docker compose version` below.
+  oo cmd docker-compose-plugin "$pkg" >/dev/null 2>&1 </dev/null || true
+  if [ "$pm" = brew ] && command -v brew >/dev/null 2>&1; then
+    plugin=$(brew --prefix docker-compose 2>/dev/null)/bin/docker-compose
+    if [ -x "$plugin" ]; then
+      mkdir -p "$HOME/.docker/cli-plugins"
+      ln -sfn "$plugin" "$HOME/.docker/cli-plugins/docker-compose"
+    fi
+  fi
+  if private.odocker.compose.installed; then
+    create.result 0 "Docker Compose installed"
+    success.log "$RESULT"
+    return $(result)
+  fi
+  create.result 1 "Docker Compose is still not installed — install $pkg with $OOSH_PM"
+  error.log "$RESULT"
+  return $(result)
+}
+
+private.odocker.compose.ensure() #  # rc 0 when the docker compose plugin works; otherwise ask on a terminal whether to install it; rc 1 when declined, non-interactive, or the install fails #
+{
+  private.odocker.compose.installed && return 0
+  if ! private.odocker.docker.installed; then
+    create.result 1 "Docker is not installed — install it with: odocker prereqs.install"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  if [ -n "$OOSH_NO_INSTALL" ]; then
+    create.result 1 "Docker Compose is not installed (OOSH_NO_INSTALL is set)"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  if ! private.odocker.terminal.is; then
+    create.result 1 "Docker Compose is not installed — install the docker-compose plugin for this package manager"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  local answer
+  read -r -p "Docker Compose is not installed. Install it now? (y/N) " answer
+  case "$answer" in
+    y|Y|yes|YES) ;;
+    *)
+      create.result 1 "Docker Compose is not installed"
+      error.log "$RESULT"
+      return $(result)
+      ;;
+  esac
+  private.odocker.compose.install
+}
+
+private.odocker.compose.run() # <args...> # run docker compose with the discovered compose file, through the keychain-aware registry helper #
+{
+  # One compose file source for the whole class: the public compose.service.*
+  # verbs pass their arguments through unchanged, so `up`, `up -d`, `down`,
+  # `start`, `stop` and `restart` stay exactly the Docker Compose commands.
+  # The registry helper is the one place builds and pulls go through on macOS
+  # (T-ODOCKER-REGISTRY-ONE-PLACE).
+  local composeFile
+  if ! composeFile=$(private.odocker.compose.file.find); then
+    create.result 1 "No compose file found"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  private.odocker.compose.ensure || return $(result)
+  private.odocker.docker.registry compose -f "$composeFile" "$@"
+}
+
+private.odocker.compose.run.tty() # <args...> # run docker compose with the discovered compose file, keeping the terminal for foreground/interactive verbs #
+{
+  # Foreground `up`, `exec`, `run`, `logs -f`, `attach` and `watch` must keep
+  # stdout on the terminal: the registry helper reads and tees its output for
+  # the macOS keychain retry and would break the interactive stream.
+  local composeFile
+  if ! composeFile=$(private.odocker.compose.file.find); then
+    create.result 1 "No compose file found"
+    error.log "$RESULT"
+    return $(result)
+  fi
+  private.odocker.compose.ensure || return $(result)
+  docker compose -f "$composeFile" "$@"
+}
+
+odocker.compose.raw() # <command> <args...> # run docker compose -f the discovered file with the given arguments verbatim — last resort for Compose commands without a method #
+{
+  private.odocker.compose.run.tty "$@"
+}
+
+odocker.compose.status.show() # <?service> # show compose status or service details
 {
   local service="$1"
   local composeFile
@@ -899,6 +2926,7 @@ odocker.compose() # <?service> # show compose status or service details
     error.log "No compose file found"
     return 1
   fi
+  private.odocker.compose.ensure || return $(result)
 
   if [ -n "$service" ]; then
     docker compose -f "$composeFile" ps "$service"
@@ -907,18 +2935,18 @@ odocker.compose() # <?service> # show compose status or service details
     docker compose -f "$composeFile" ps
   fi
 }
-odocker.compose.completion.service() {
+odocker.compose.status.show.completion.service() {
   private.odocker.compose.services
   private.odocker.container.list.running
 }
 
-odocker.up() # <container> <?portOrOffset:0> <?docker> # start a container, run an image, or start a compose service (offset or SSH port)
+odocker.compose.start() # <container> <?portOrOffset:0> <?withDocker:no> # start a container, run an image, or start a compose service (offset or SSH port)
 {
   local container="$1"
   if [ -z "$container" ]; then
-    echo "Usage: odocker up <container|image|service> <?portOrOffset:0> <?docker>"
+    echo "Usage: odocker compose.start <container|image|service> <?portOrOffset:0> <?withDocker:no>"
     echo ""
-    odocker.container.list
+    odocker.container.list.all
     echo ""
     odocker.image.list
     return 0
@@ -941,7 +2969,7 @@ odocker.up() # <container> <?portOrOffset:0> <?docker> # start a container, run 
       read -p "Reset from $image with offset $portOffset? (y/N) " confirm
       if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
         docker rm -f "$container" 2>/dev/null
-        odocker.run.sshd "$image" "$container" "$rawPortArg" "$dockerArg"
+        odocker.container.run.sshd "$image" "$container" "$rawPortArg" "$dockerArg"
         return $?
       else
         console.log "Aborted"
@@ -955,10 +2983,13 @@ odocker.up() # <container> <?portOrOffset:0> <?docker> # start a container, run 
     local exposedPorts
     exposedPorts=$(docker inspect --format '{{json .Config.ExposedPorts}}' "$container" 2>/dev/null)
     if echo "$exposedPorts" | grep -q '"22/tcp"'; then
-      odocker.run.sshd "$container" "" "$rawPortArg" "$dockerArg"
+      odocker.container.run.sshd "$container" "" "$rawPortArg" "$dockerArg"
     else
       console.log "Running new container from image: $container (detached)"
-      local dockerOpt=$(private.odocker.docker.socket.opt)
+      local dockerOpt=""
+      if [ "$dockerArg" = "docker" ] || [ "$dockerArg" = "yes" ]; then
+        dockerOpt=$(private.odocker.docker.socket.opt)
+      fi
       local cid
       cid=$(docker run -d $dockerOpt "$container")
       local rc=$?
@@ -974,8 +3005,9 @@ odocker.up() # <container> <?portOrOffset:0> <?docker> # start a container, run 
     local composeFile
     composeFile=$(private.odocker.compose.file.find)
     if [ $? -eq 0 ]; then
+      private.odocker.compose.ensure || return $(result)
       console.log "Starting compose service: $container"
-      docker compose -f "$composeFile" up -d "$container"
+      private.odocker.docker.registry compose -f "$composeFile" up -d "$container"
     else
       error.log "Not found as container, image, or compose service: $container"
       return 1
@@ -989,19 +3021,19 @@ odocker.up() # <container> <?portOrOffset:0> <?docker> # start a container, run 
   fi
   return $rc
 }
-odocker.up.completion.container() {
+odocker.compose.start.completion.container() {
   private.odocker.container.list.all
   private.odocker.image.list
   private.odocker.compose.services 2>/dev/null
 }
 
-odocker.down() # <container> # stop a container or compose service
+odocker.compose.stop() # <container> # stop a container or compose service
 {
   local container="$1"
   if [ -z "$container" ]; then
-    echo "Usage: odocker down <container|service>"
+    echo "Usage: odocker compose.stop <container|service>"
     echo ""
-    odocker.container.list
+    odocker.container.list.all
     return 0
   fi
 
@@ -1014,6 +3046,7 @@ odocker.down() # <container> # stop a container or compose service
     local composeFile
     composeFile=$(private.odocker.compose.file.find)
     if [ $? -eq 0 ]; then
+      private.odocker.compose.ensure || return $(result)
       console.log "Stopping compose service: $container"
       docker compose -f "$composeFile" stop "$container"
     else
@@ -1029,16 +3062,83 @@ odocker.down() # <container> # stop a container or compose service
   fi
   return $rc
 }
-odocker.down.completion.container() {
+odocker.compose.stop.completion.container() {
   private.odocker.container.list.running
   private.odocker.compose.services 2>/dev/null
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
+# PURE COMPOSE SERVICE LIFECYCLE
+# One method per Docker Compose verb. compose.start and compose.stop stay the
+# polymorphic container/image/service convenience commands; these are the
+# explicit 1:1 forms.
+# ─────────────────────────────────────────────────────────────────────────────
+
+odocker.compose.service.up() # <service...> # run docker compose up in the foreground #
+{
+  console.log "Compose up: ${*:-all services}"
+  private.odocker.compose.run.tty up "$@"
+  local rc=$?
+  [ $rc -eq 0 ] && success.log "Compose up: ${*:-all services}" || error.log "Compose up failed with exit code $rc"
+  return $rc
+}
+
+odocker.compose.service.up.detached() # <service...> # run docker compose up -d #
+{
+  console.log "Compose up -d: ${*:-all services}"
+  private.odocker.compose.run up -d "$@"
+  local rc=$?
+  [ $rc -eq 0 ] && success.log "Compose up -d: ${*:-all services}" || error.log "Compose up -d failed with exit code $rc"
+  return $rc
+}
+
+odocker.compose.service.down() #  # run docker compose down (stop and remove containers and networks) #
+{
+  console.log "Compose down"
+  private.odocker.compose.run down
+  local rc=$?
+  [ $rc -eq 0 ] && success.log "Compose down" || error.log "Compose down failed with exit code $rc"
+  return $rc
+}
+
+odocker.compose.service.start() # <service...> # run docker compose start #
+{
+  console.log "Compose start: ${*:-all services}"
+  private.odocker.compose.run start "$@"
+  local rc=$?
+  [ $rc -eq 0 ] && success.log "Compose start: ${*:-all services}" || error.log "Compose start failed with exit code $rc"
+  return $rc
+}
+
+odocker.compose.service.stop() # <service...> # run docker compose stop #
+{
+  console.log "Compose stop: ${*:-all services}"
+  private.odocker.compose.run stop "$@"
+  local rc=$?
+  [ $rc -eq 0 ] && success.log "Compose stop: ${*:-all services}" || error.log "Compose stop failed with exit code $rc"
+  return $rc
+}
+
+odocker.compose.service.restart() # <service...> # run docker compose restart #
+{
+  console.log "Compose restart: ${*:-all services}"
+  private.odocker.compose.run restart "$@"
+  local rc=$?
+  [ $rc -eq 0 ] && success.log "Compose restart: ${*:-all services}" || error.log "Compose restart failed with exit code $rc"
+  return $rc
+}
+
+odocker.compose.service.up.completion.service() { private.odocker.compose.services; }
+odocker.compose.service.up.detached.completion.service() { private.odocker.compose.services; }
+odocker.compose.service.start.completion.service() { private.odocker.compose.services; }
+odocker.compose.service.stop.completion.service() { private.odocker.compose.services; }
+odocker.compose.service.restart.completion.service() { private.odocker.compose.services; }
+
+# ─────────────────────────────────────────────────────────────────────────────
 # STATUS & MAINTENANCE
 # ─────────────────────────────────────────────────────────────────────────────
 
-odocker.status() # # show Docker overview: images, containers, disk usage
+odocker.status.show() # # show Docker overview: images, containers, disk usage
 {
   console.log "=== Running Containers ==="
   {
@@ -1069,7 +3169,7 @@ odocker.status() # # show Docker overview: images, containers, disk usage
   docker system df 2>/dev/null
 }
 
-odocker.lifecycle() # # check health of containers, images, and compose services
+odocker.health.check() # # check health of containers, images, and compose services
 {
   console.log "=== Container Health ==="
   {
@@ -1135,31 +3235,35 @@ odocker.lifecycle() # # check health of containers, images, and compose services
   docker system df 2>/dev/null
 }
 
-odocker.disk() # # show Docker disk usage details
+odocker.disk.show() # # show Docker disk usage details
 {
   docker system df -v 2>/dev/null
 }
 
-odocker.prune() # <container> # remove a stopped container and its image
+odocker.container.prune() # <container> # remove a stopped container and its image
 {
   local container="$1"
 
   if [ -z "$container" ]; then
-    echo "Usage: odocker prune <container>"
+    echo "Usage: odocker container.prune <container>"
     echo ""
-    odocker.container.list
+    odocker.container.list.all
     return 1
   fi
 
   # Selective prune: remove container and its image
-  local image
+  local image sshPort
   image=$(docker inspect --format '{{.Config.Image}}' "$container" 2>/dev/null)
+  sshPort=$(private.odocker.container.ssh.port.get "$container")
+  [ -n "$sshPort" ] && ossh connection.close "$container" >/dev/null 2>&1
 
   # Remove the container
   docker rm -f "$container" 2>/dev/null
   local rc=$?
   if [ $rc -eq 0 ]; then
     success.log "Container $container removed"
+    # and the ssh Host container.ssh.start made for it (T-ODOCKER-PRUNE-FORGETS-HOST)
+    private.odocker.container.ssh.forget "$container" "$sshPort"
   else
     error.log "Failed to remove container: $container"
     return $rc
@@ -1181,13 +3285,15 @@ odocker.prune() # <container> # remove a stopped container and its image
     fi
   fi
 }
-odocker.prune.completion.container() {
+
+odocker.container.prune.completion.container() {
   private.odocker.container.list.all
   private.odocker.image.list
 }
 
-odocker.prune.all() # # full system prune including unused images and volumes
+odocker.system.prune() # <?force:no> # full system prune including unused images and volumes; force=yes skips the confirmation
 {
+  local force="${1:-no}"
   console.log "WARNING: This will remove ALL unused data:"
   console.log "  - All stopped containers"
   console.log "  - All unused images (not just dangling)"
@@ -1199,10 +3305,12 @@ odocker.prune.all() # # full system prune including unused images and volumes
   docker system df 2>/dev/null
   echo ""
 
-  read -p "Continue? (y/N) " confirm
-  if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
-    console.log "Aborted"
-    return 0
+  if [ "$force" != "yes" ]; then
+    read -p "Continue? (y/N) " confirm
+    if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
+      console.log "Aborted"
+      return 0
+    fi
   fi
 
   docker system prune -a --volumes -f 2>/dev/null
@@ -1216,6 +3324,357 @@ odocker.prune.all() # # full system prune including unused images and volumes
   fi
   return $rc
 }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# EXPLICIT CORE: CONTAINER VERBS NOT COVERED ABOVE
+# ─────────────────────────────────────────────────────────────────────────────
+
+odocker.container.start() # <container...> # start one or more stopped containers #
+{ docker start "$@"; }
+
+odocker.container.restart() # <container...> # restart one or more containers #
+{ docker restart "$@"; }
+
+odocker.container.kill() # <container...> # kill one or more running containers #
+{ docker kill "$@"; }
+
+odocker.container.pause() # <container...> # pause all processes in one or more containers #
+{ docker pause "$@"; }
+
+odocker.container.unpause() # <container...> # unpause all processes in one or more containers #
+{ docker unpause "$@"; }
+
+odocker.container.rename() # <old> <new> # rename a container #
+{ docker rename "$@"; }
+
+odocker.container.update() # <container> <args...> # update the configuration of a container (docker update arguments) #
+{ docker update "$@"; }
+
+odocker.container.port.show() # <container> <?port> # list port mappings, or one mapping, for a container #
+{ docker port "$@"; }
+
+odocker.container.top() # <container> <?args...> # display the running processes of a container #
+{ docker top "$@"; }
+
+odocker.container.stats() # <container...> <?args...> # stream resource usage statistics for containers #
+{ docker stats "$@"; }
+
+odocker.container.copy() # <src> <dst> # copy files between a container and the local filesystem #
+{ docker cp "$@"; }
+
+odocker.container.inspect() # <container...> # return low-level information about containers #
+{ docker inspect "$@"; }
+
+odocker.container.prune.all() # <?force:no> # remove all stopped containers; force=yes skips the confirmation #
+{
+  local force="${1:-no}"
+  if [ "$force" = yes ]; then docker container prune -f; else docker container prune; fi
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# EXPLICIT CORE: IMAGES
+# ─────────────────────────────────────────────────────────────────────────────
+
+odocker.image.pull() # <image...> # pull one or more images from a registry #
+{ private.odocker.docker.registry pull "$@"; }
+
+odocker.image.push() # <image...> # push one or more images to a registry #
+{ private.odocker.docker.registry push "$@"; }
+
+odocker.image.tag() # <source> <target> # create a tag that refers to a source image #
+{ docker tag "$@"; }
+
+odocker.image.history() # <image> # show the history of an image #
+{ docker history "$@"; }
+
+odocker.image.inspect() # <image...> # return low-level information about images #
+{ docker inspect "$@"; }
+
+odocker.image.prune() # <?force:no> # remove unused images; force=yes skips the confirmation #
+{
+  local force="${1:-no}"
+  if [ "$force" = yes ]; then docker image prune -f; else docker image prune; fi
+}
+
+odocker.image.build() # <context> <?tag> # build an image from a Dockerfile in <context>, optionally tagged #
+{
+  local context="$1"
+  if [ -z "$context" ]; then
+    error.log "Usage: odocker image.build <context> <?tag>"
+    return 1
+  fi
+  shift
+  local tag="$1"
+  if [ -n "$tag" ]; then
+    private.odocker.docker.registry build -t "$tag" "$context"
+  else
+    private.odocker.docker.registry build "$context"
+  fi
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# EXPLICIT CORE: NETWORKS, VOLUMES
+# ─────────────────────────────────────────────────────────────────────────────
+
+private.odocker.network.list() { docker network ls --format '{{.Name}}' 2>/dev/null; }
+private.odocker.volume.list() { docker volume ls --format '{{.Name}}' 2>/dev/null; }
+private.odocker.context.list() { docker context ls --format '{{.Name}}' 2>/dev/null; }
+private.odocker.buildx.list() { docker buildx ls --format '{{.Name}}' 2>/dev/null; }
+
+odocker.network.list() # <?args...> # list Docker networks #
+{ docker network ls "$@"; }
+
+odocker.network.create() # <name> <?args...> # create a Docker network #
+{ docker network create "$@"; }
+
+odocker.network.remove() # <network...> # remove one or more Docker networks #
+{ docker network rm "$@"; }
+
+odocker.network.inspect() # <network...> # return low-level information about networks #
+{ docker network inspect "$@"; }
+
+odocker.network.connect() # <network> <container> # connect a container to a network #
+{ docker network connect "$@"; }
+
+odocker.network.disconnect() # <network> <container> # disconnect a container from a network #
+{ docker network disconnect "$@"; }
+
+odocker.network.prune() # <?force:no> # remove unused networks; force=yes skips the confirmation #
+{
+  local force="${1:-no}"
+  if [ "$force" = yes ]; then docker network prune -f; else docker network prune; fi
+}
+
+odocker.volume.list() # <?args...> # list Docker volumes #
+{ docker volume ls "$@"; }
+
+odocker.volume.create() # <name> <?args...> # create a Docker volume #
+{ docker volume create "$@"; }
+
+odocker.volume.remove() # <volume...> # remove one or more Docker volumes #
+{ docker volume rm "$@"; }
+
+odocker.volume.inspect() # <volume...> # return low-level information about volumes #
+{ docker volume inspect "$@"; }
+
+odocker.volume.prune() # <?force:no> # remove unused volumes; force=yes skips the confirmation #
+{
+  local force="${1:-no}"
+  if [ "$force" = yes ]; then docker volume prune -f; else docker volume prune; fi
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# EXPLICIT CORE: SYSTEM, REGISTRY, BUILDX, CONTEXT
+# ─────────────────────────────────────────────────────────────────────────────
+
+odocker.system.info() # <?args...> # display system-wide Docker information #
+{ docker info "$@"; }
+
+odocker.system.version() # <?args...> # show the Docker version #
+{ docker version "$@"; }
+
+odocker.system.events() # <?args...> # stream Docker system events #
+{ docker system events "$@"; }
+
+private.odocker.docker.installed() #  # rc 0 when the docker client is on PATH; rc 1 when it is not #
+{ command -v docker >/dev/null 2>&1; }
+
+private.odocker.compose.installed() #  # rc 0 when the docker compose plugin answers `docker compose version`; rc 1 when it is not installed #
+{
+  command -v docker >/dev/null 2>&1 || return 1
+  docker compose version >/dev/null 2>&1
+}
+
+odocker.system.container.is() # <?root:/> # report whether this computer is inside a container — "inside a container (docker)", "inside a container (podman)" or "not a container"; rc 0 inside, rc 1 outside; root lets a test use a fixture #
+{
+  local runtime
+  if runtime=$(private.this.container.get "$@"); then
+    echo "inside a container ($runtime)"
+    return 0
+  fi
+  echo "not a container"
+  return 1
+}
+odocker.system.container.is.completion.root() { echo "/"; }
+
+odocker.system.installed() # <?what:both> # rc 0 when docker and the compose plugin are installed, or only the named one; what is both, docker or compose; on rc 1 echoes what is missing #
+{
+  local what="${1:-both}" missing=""
+  case "$what" in
+    both|all)
+      private.odocker.docker.installed || missing="docker"
+      private.odocker.compose.installed || missing="${missing:+$missing }compose"
+      ;;
+    docker)
+      private.odocker.docker.installed || missing="docker"
+      ;;
+    compose|docker-compose)
+      private.odocker.compose.installed || missing="compose"
+      ;;
+    *)
+      echo "Usage: odocker system.installed <?what:both>  # both | docker | compose" >&2
+      return 1
+      ;;
+  esac
+  [ -z "$missing" ] && return 0
+  echo "missing: $missing"
+  return 1
+}
+
+odocker.system.installed.completion.what() {
+  printf '%s\n' both docker compose | grep "^${1:-}"
+}
+
+odocker.registry.login() # <registry> <?args...> # authenticate to a registry #
+{ private.odocker.docker.registry login "$@"; }
+
+odocker.registry.logout() # <registry...> # log out from a registry #
+{ private.odocker.docker.registry logout "$@"; }
+
+odocker.registry.search() # <term...> # search a registry for images #
+{ docker search "$@"; }
+
+odocker.buildx.list() # <?args...> # list builder instances #
+{ docker buildx ls "$@"; }
+
+odocker.buildx.create() # <name> <?args...> # create a builder instance #
+{ docker buildx create "$@"; }
+
+odocker.buildx.use() # <name> # switch the current builder instance #
+{ docker buildx use "$@"; }
+
+odocker.buildx.inspect() # <?name> # inspect a builder instance #
+{ docker buildx inspect "$@"; }
+
+odocker.buildx.remove() # <name...> # remove one or more builder instances #
+{ docker buildx rm "$@"; }
+
+odocker.buildx.build() # <args...> # build with BuildKit (docker buildx build arguments) #
+{ private.odocker.docker.registry buildx build "$@"; }
+
+odocker.context.list() # <?args...> # list Docker contexts #
+{ docker context ls "$@"; }
+
+odocker.context.create() # <name> <?args...> # create a Docker context #
+{ docker context create "$@"; }
+
+odocker.context.use() # <name> # switch the current Docker context #
+{ docker context use "$@"; }
+
+odocker.context.remove() # <name...> # remove one or more Docker contexts #
+{ docker context rm "$@"; }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# EXPLICIT CORE: REMAINING COMPOSE SERVICE VERBS
+# ─────────────────────────────────────────────────────────────────────────────
+
+odocker.compose.service.logs() # <service...> # show compose service logs (docker compose logs) #
+{ private.odocker.compose.run.tty logs "$@"; }
+
+odocker.compose.service.exec() # <args...> # execute a command in a compose service (docker compose exec arguments) #
+{ private.odocker.compose.run.tty exec "$@"; }
+
+odocker.compose.service.run() # <args...> # run a one-off command in a compose service (docker compose run arguments) #
+{ private.odocker.compose.run.tty run "$@"; }
+
+odocker.compose.service.config() # <?args...> # validate and view the composed configuration #
+{ private.odocker.compose.run.tty config "$@"; }
+
+odocker.compose.service.build() # <service...> # build compose service images #
+{ private.odocker.compose.run build "$@"; }
+
+odocker.compose.service.pull() # <service...> # pull compose service images #
+{ private.odocker.compose.run pull "$@"; }
+
+odocker.compose.service.list() # <?args...> # list Compose projects #
+{ private.odocker.compose.ensure || return $(result); docker compose ls "$@"; }
+
+odocker.compose.service.remove() # <service...> # remove stopped compose service containers #
+{ private.odocker.compose.run.tty rm "$@"; }
+
+odocker.compose.service.create() # <service...> # create compose service containers without starting them #
+{ private.odocker.compose.run.tty create "$@"; }
+
+odocker.compose.service.kill() # <service...> # kill compose service containers #
+{ private.odocker.compose.run.tty kill "$@"; }
+
+odocker.compose.service.pause() # <service...> # pause compose services #
+{ private.odocker.compose.run.tty pause "$@"; }
+
+odocker.compose.service.unpause() # <service...> # unpause compose services #
+{ private.odocker.compose.run.tty unpause "$@"; }
+
+odocker.compose.service.port() # <service> <privatePort> # print the public port for a private compose port #
+{ private.odocker.compose.run.tty port "$@"; }
+
+odocker.compose.service.top() # <service...> # display the running processes of compose services #
+{ private.odocker.compose.run.tty top "$@"; }
+
+odocker.compose.service.images() # <service...> # list images used by compose services #
+{ private.odocker.compose.run.tty images "$@"; }
+
+odocker.compose.service.events() # <?service...> # stream events from compose services #
+{ private.odocker.compose.run.tty events "$@"; }
+
+odocker.compose.service.wait() # <service...> # block until compose service containers stop #
+{ private.odocker.compose.run.tty wait "$@"; }
+
+odocker.compose.service.copy() # <src> <dst> # copy files between a compose service and the local filesystem #
+{ private.odocker.compose.run.tty cp "$@"; }
+
+odocker.compose.service.push() # <service...> # push compose service images #
+{ private.odocker.compose.run push "$@"; }
+
+odocker.compose.service.version() # <?args...> # show the Docker Compose version #
+{ private.odocker.compose.ensure || return $(result); docker compose version "$@"; }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LAST RESORT
+# ─────────────────────────────────────────────────────────────────────────────
+
+odocker.raw() # <command> <args...> # run docker <command> <args...> verbatim — the documented last resort; every use needs a comment saying why no method fits #
+{
+  docker "$@"
+}
+
+odocker.raw.completion.command() {
+  # The stable Docker top-level command set. Kept static: Tab must not call the
+  # Docker client, and an unknown new command can still be typed.
+  printf '%s\n' \
+    attach build builder commit compose config container context cp create \
+    diff events exec export history image images import info init inspect kill \
+    load login logout logs manifest network node pause plugin port ps pull push \
+    rename restart rm rmi run save search secret service stack start stats stop \
+    swarm system tag top trust unpause update version volume wait buildx scout \
+  | grep "^${1:-}"
+}
+
+odocker.compose.raw.completion.command() {
+  # Docker Compose v2 commands; an unknown new verb can still be typed.
+  printf '%s\n' \
+    attach bridge build config cp create down events exec images kill logs ls \
+    pause port ps publish pull push restart rm run scale start stop top unpause \
+    up version wait watch \
+  | grep "^${1:-}"
+}
+
+odocker.parameter.completion.network() { private.odocker.network.list; }
+odocker.parameter.completion.volume() { private.odocker.volume.list; }
+odocker.parameter.completion.context() { private.odocker.context.list; }
+odocker.parameter.completion.builder() { private.odocker.buildx.list; }
+
+odocker.container.rename.completion.old() { private.odocker.container.list.all; }
+odocker.container.copy.completion.src() { compgen -f; }
+odocker.container.copy.completion.dst() { compgen -f; }
+odocker.image.tag.completion.source() { private.odocker.image.list; }
+odocker.image.tag.completion.target() { :; }
+odocker.image.build.completion.tag() { :; }
+odocker.registry.login.completion.registry() { :; }
+odocker.registry.logout.completion.registry() { :; }
+odocker.registry.search.completion.term() { :; }
+odocker.compose.service.port.completion.privatePort() { :; }
+odocker.compose.service.copy.completion.src() { compgen -f; }
+odocker.compose.service.copy.completion.dst() { compgen -f; }
 
 # ─────────────────────────────────────────────────────────────────────────────
 # USAGE & START
@@ -1234,26 +3693,34 @@ odocker.usage()
 
   Examples
     $this workspace.get
+    $this workspace.get /path/to/check         # report whether that path would do
+    $this workspace.init                       # create the default root, then set it
     $this workspace.set /path/to/workspaces
     $this workspace.list
-    $this container.list
+    $this container.list.all
     $this image.list
-    $this ps
-    $this build nakedUbuntu/20.04.sshd
-    $this run.sshd naked_ubuntu_20_04_sshd
-    $this exec fervent_ritchie
-    $this enter fervent_ritchie
-    $this create naked_ubuntu_24_04 mycontainer
-    $this up mycontainer
-    $this down mycontainer
-    $this file.find fervent_ritchie
-    $this stop fervent_ritchie
-    $this log fervent_ritchie
-    $this compose
-    $this status
-    $this lifecycle
-    $this disk
-    $this prune
+    $this container.list.running
+    $this workspace.build nakedUbuntu/20.04.sshd
+    $this container.run.sshd naked_ubuntu_20_04_sshd
+    $this container.exec fervent_ritchie
+    $this container.enter fervent_ritchie
+    $this container.create naked_ubuntu_24_04 mycontainer
+    $this compose.start mycontainer
+    $this compose.stop mycontainer
+    $this compose.service.up.detached web db
+    $this compose.service.restart web
+    $this compose.service.down
+    $this network.list
+    $this raw network inspect bridge
+    $this compose.raw logs --tail 20
+    $this dockerfile.find fervent_ritchie
+    $this container.stop fervent_ritchie
+    $this container.log.show fervent_ritchie
+    $this compose.status.show
+    $this status.show
+    $this health.check
+    $this disk.show
+    $this container.prune
     ----------
   "
 }
@@ -1283,13 +3750,67 @@ odocker.parameter.completion.service() {
   private.odocker.compose.services
 }
 
-odocker.parameter.completion.docker() {
-  echo "docker"
+odocker.parameter.completion.withDocker() { printf '%s\n' no docker; }
+
+odocker.parameter.completion.force() { printf '%s\n' no yes; }
+
+odocker.parameter.completion.user() {
+  # the users the naked images log in with (container.ssh.start, container.oosh.install)
+  echo test
+  echo root
 }
 
 odocker.start()
 {
   source this
+  # os sourced once here — a lower script (os-release, os.check.env), as ossh,
+  # user and disk do; os sources only this and ogit (the boss, 2026-10-22)
+  source os
+  # ossh sourced once here — a lower script (ssh, its control path, the remote
+  # prelude, the Host completion); ossh never uses odocker (the boss, 2026-10-22)
+  source ossh
+  # The default asks the command `oo mode.base.get`, so it is resolved
+  # here, not at file scope — and only when neither env nor config set it.
+  : ${ODOCKER_WORKSPACES:=$(private.odocker.workspaces.default.get)}
+  # Started (not sourced — Tab completion and the tests source this file) for
+  # a method that runs docker: install what odocker needs first. The usage,
+  # help and the workspace methods need no docker (T-ODOCKER-PREREQ-START).
+  # OOSH_NO_INSTALL (every test run): install nothing, change no group or
+  # config on the machine the tests run on (T-ODOCKER-START-NO-INSTALL).
+  # oo.cmd refuses a package under it (T-CMD-NO-INSTALL), but this step does
+  # more than oo.cmd: Docker's repository
+  # (a download, $SUDO install into /etc), the engine start and the group —
+  # so the whole step stays behind the gate.
+  if [ "${0##*/}" = "odocker" ] && [ -z "$OOSH_NO_INSTALL" ]; then
+    case "${1:-}" in
+      ""|usage|help*|completion.discover|workspace|workspace.*|socket.*|support.*|prereqs.install) ;;
+      *) # Missing is a warning: a method that needs no docker (the picker of
+         # `odocker compose.start`) still runs; a docker call fails on its own.
+         private.odocker.prereqs.ensure || warn.log "$RESULT"
+         # The mounted socket belongs to the host's group: join a group with its
+         # GID. A membership this shell does not know yet takes effect for this
+         # very call through `sg`, once (ODOCKER_SG guards against a loop).
+         private.odocker.socket.access.ensure
+         case "$RESULT" in
+           sg:*) if [ -z "$ODOCKER_SG" ] && command -v sg >/dev/null 2>&1; then
+                   exec env ODOCKER_SG=1 sg "${RESULT#sg:}" -c "$(printf '%q ' "$0" "$@")"
+                 elif [ -z "$ODOCKER_SG" ]; then
+                   # No sg (Alpine's BusyBox, and no package has one): the
+                   # membership counts from the next login (T-ODOCKER-NO-SG-NEXT-LOGIN).
+                   important.log "odocker: $(id -un) is now in group ${RESULT#sg:} — that takes effect at the next login (no sg here to use it at once): log out and back in"
+                 fi ;;
+         esac
+         # A container named by its ID because no docker program was there to
+         # tell its name (started by plain `docker run`): now there is one.
+         # config as a command: sourcing it would cost every odocker start
+         # (the boss, 2026-10-22); the corrected name comes back on stdout.
+         if [[ "${OOSH_SSH_CONFIG_HOST:-}" =~ ^[0-9a-f]{12}$ ]]; then
+           local refreshedName
+           refreshedName=$(config host.name.refresh </dev/null 2>/dev/null) && [ -n "$refreshedName" ] \
+             && export OOSH_SSH_CONFIG_HOST="$refreshedName"
+         fi ;;
+    esac
+  fi
   this.start "$@"
 }
 
