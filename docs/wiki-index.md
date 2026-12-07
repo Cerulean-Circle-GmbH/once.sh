@@ -37,6 +37,7 @@ Welcome to the documentation wiki for the oosh / once.sh project. This wiki prov
 ## Infrastructure Tools
 
 - [SSH Management (ossh)](ossh.md) - SSH keys, configs, remote installation, ProxyJump multi-hop
+- [Method placement (`user` vs `ossh`)](method-placement.md) - Which method belongs in which script: the one-way dependency, ownership charters, and the moves worth making
 - [Docker Wrapper (odocker)](odocker.md) - Docker image/container management, workspace builds, container reset
 - [Headless Setup (su/setup)](setup.md) - What install state 50 runs: Docker, Node.js via nvm, VNC / Screen Sharing, Samba / File Sharing
 - [Git Wrapper (ogit)](ogit.md) - every git call in oosh; branch/remote/commit/tag/stash/trust nouns; worktree↔clone layout
