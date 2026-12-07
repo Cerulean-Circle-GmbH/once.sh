@@ -718,8 +718,14 @@ function once.su.mkcert.install() #
     # wget https://github.com/FiloSottile/mkcert/releases/download/v1.4.3/mkcert-v1.4.3-linux-amd64
     # mv mkcert-v1.4.3-linux-amd64 /usr/local/bin/mkcert
     # chmod +x /usr/local/bin/mkcert
-    curl -s https://api.github.com/repos/FiloSottile/mkcert/releases/latest| grep browser_download_url  | grep linux-amd64 | cut -d '"' -f 4 | wget -qi -
-    mv mkcert-v*-linux-amd64 mkcert
+    # pick the build for this processor (Apple Silicon / Raspberry Pi containers are not amd64)
+    local mkcertArch=amd64
+    case "$(uname -m)" in
+      aarch64|arm64) mkcertArch=arm64 ;;
+      armv7l|armv6l) mkcertArch=arm ;;
+    esac
+    curl -s https://api.github.com/repos/FiloSottile/mkcert/releases/latest| grep browser_download_url  | grep "linux-$mkcertArch\"" | cut -d '"' -f 4 | wget -qi -
+    mv mkcert-v*-linux-$mkcertArch mkcert
     chmod a+x mkcert
     mv mkcert /usr/local/bin/
   fi
@@ -1068,11 +1074,18 @@ once.service.install() #
 function once.su.npm.install() #
 {
       once.cmd curl
-      if ! which npm > /dev/null; then
-        curl -sL https://deb.nodesource.com/setup_16.x | bash -
+      # Node.js 26 (Active LTS); an installed Node older than 26 is upgraded
+      local nodeMajor=26
+      local haveMajor=""
+      if which node > /dev/null; then
+        haveMajor=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/')
+      fi
+      if ! which npm > /dev/null || [ -z "$haveMajor" ] || [ "$haveMajor" -lt "$nodeMajor" ]; then
+        console.log "installing Node.js $nodeMajor (found: ${haveMajor:-none})"
+        curl -fsSL https://deb.nodesource.com/setup_${nodeMajor}.x | bash -
         $ONCE_PM nodejs
       else
-        console.log "nodejs allready installed!";
+        console.log "nodejs allready installed: $(node -v)";
       fi
       
       once.su.npm.update.shell
@@ -2749,14 +2762,26 @@ once.repo.init() #
     # config.get, not the command that no longer exists:
     # that one always failed, so every run created 2cuBitbucket again
     # (T-OSSH-RENAMES-OBJECT-VERB). The block itself is not wanted here.
+    # Bitbucket Cloud serves Git over SSH only on ssh.bitbucket.org since
+    # 2026-11/12 (bitbucket.org refuses SSH). Move an existing 2cuBitbucket
+    # alias that still points at bitbucket.org, then (re)create it.
+    if ossh config.get 2cuBitbucket 2>/dev/null | grep -qE '^[[:space:]]*HostName[[:space:]]+bitbucket\.org[[:space:]]*$'; then
+      warn.log "2cuBitbucket still points at bitbucket.org — moving it to ssh.bitbucket.org"
+      ossh config.delete 2cuBitbucket
+    fi
     if ! ossh config.get 2cuBitbucket >/dev/null; then
       success.log "creating config 2cuBitbucket"
-      #ossh config.create 2cuBitbucket git@bitbucket.org:donges/eamd.ucp.git "$OOSH_DIR/templates/user/developking.ssh/id_rsa"
+      #ossh config.create 2cuBitbucket git@ssh.bitbucket.org:donges/eamd.ucp.git "$OOSH_DIR/templates/user/developking.ssh/id_rsa"
       dir=$( user get basehome )
       if [ -n "$dir" ]; then
-        ossh config.create 2cuBitbucket git@bitbucket.org:donges/eamd.ucp.git "$dir/developking/.ssh/id_rsa"
+        ossh config.create 2cuBitbucket git@ssh.bitbucket.org:donges/eamd.ucp.git "$dir/developking/.ssh/id_rsa"
         ossh config.save.last
       fi
+    fi
+    # a non-interactive clone fails on an unknown host key
+    if ! ssh-keygen -F ssh.bitbucket.org >/dev/null 2>&1; then
+      mkdir -p ~/.ssh
+      ssh-keyscan ssh.bitbucket.org >> ~/.ssh/known_hosts 2>/dev/null
     fi
     once.cmd git
     git clone -c core.symlinks=true 2cuBitbucket:donges/eamd.ucp.git EAMD.ucp
@@ -2792,6 +2817,24 @@ once.check.repo.checkedout.scenario.branch() #
 
   cd $REPO_DIR
   local currentBranch=$(git rev-parse --abbrev-ref HEAD)
+
+  # Images built before 2026-11 run their 2023 once.init before oosh updates
+  # itself, so a fresh install arrives here with the old default dev/neom
+  # already saved in .once. Only a fresh clone is still on Bitbucket's default
+  # branch master: then use the current default. Existing installs keep theirs.
+  # The branch comes from ONCE_BRANCH (e.g. set by WODA.2023 ./up), default
+  # dev/WODA245 — see once.init.
+  if [ "$currentBranch" = "master" ] &&
+     [ "$ONCE_SCENARIO_BRANCH" = "dev/neom" ] &&
+     [ "$ONCE_LATEST_BRANCH" = "dev/neom" ]; then
+    local freshBranch="${ONCE_BRANCH:-dev/WODA245}"
+    important.log "fresh install with the 2023 default branch dev/neom: using $freshBranch"
+    export ONCE_SCENARIO_BRANCH="$freshBranch"
+    export ONCE_LATEST_BRANCH="$freshBranch"
+    if [ -f "$ONCE_DEFAULT_SCENARIO/.once" ]; then
+      sed -i "s;^\\(export \\)*ONCE_\\(SCENARIO\\|LATEST\\)_BRANCH=dev/neom\$;export ONCE_\\2_BRANCH=$freshBranch;" "$ONCE_DEFAULT_SCENARIO/.once"
+    fi
+  fi
 
   console.log "
   current branch      : $currentBranch
@@ -6299,10 +6342,13 @@ once.init() # forces reinitialisation
     ONCE_INITIAL_PATH=$PATH
   fi
 
-  ONCE_LATEST_BRANCH=dev/neom
+  # EAMD.ucp branch of a new installation: ONCE_BRANCH from the environment
+  # (e.g. WODA.2023 ./up passes it into the container), default dev/WODA245.
+  # An existing installation keeps the branch saved in its scenario's .once.
+  ONCE_LATEST_BRANCH="${ONCE_BRANCH:-dev/WODA245}"
   #ONCE_SCENARIO_BRANCH=prod/WODA
   #ONCE_SCENARIO_BRANCH=prod/Scenarios/com/shiftphones/shifter
-  ONCE_SCENARIO_BRANCH=dev/neom
+  ONCE_SCENARIO_BRANCH="${ONCE_BRANCH:-dev/WODA245}"
 
 
   ONCE_REVERSE_PROXY_CONFIG='[["auth","test.wo-da.de"],["snet","test.wo-da.de"],["structr","test.wo-da.de"]]'
@@ -8566,7 +8612,7 @@ once.repo.clone.3rdpartycomponents() #
     if [ -d "$REPO_DIR/3rdPartyComponents/" ]; then
       mv $REPO_DIR/3rdPartyComponents $REPO_DIR/3rdPartyComponents.bak
     fi
-    #git clone git@bitbucket.org:donges/3rdpartycomponents.git 3rdPartyComponents
+    #git clone git@ssh.bitbucket.org:donges/3rdpartycomponents.git 3rdPartyComponents
     git clone 2cuBitbucket:donges/3rdpartycomponents.git 3rdPartyComponents
   fi
 }
@@ -8588,12 +8634,12 @@ deprecated.once.clone.3rdpartycomponents(){
         message "Installing 3rdPartyComponents..."
         cd $ONCE_REPO_PREFIX/EAMD.ucp
         rm -r 3rdPartyComponents
-        GIT_SSH_COMMAND='ssh -i $SSH_PATH -o IdentitiesOnly=yes' git clone git@bitbucket.org:donges/3rdpartycomponents.git 3rdPartyComponents
+        GIT_SSH_COMMAND='ssh -i $SSH_PATH -o IdentitiesOnly=yes' git clone git@ssh.bitbucket.org:donges/3rdpartycomponents.git 3rdPartyComponents
     else
         message "Creating New EAMD.ucp/3rdPartyComponents...."
         cd $ONCE_REPO_PREFIX/EAMD.ucp
         rm -r 3rdPartyComponents
-        GIT_SSH_COMMAND='ssh -i $SSH_PATH -o IdentitiesOnly=yes' git clone git@bitbucket.org:donges/3rdpartycomponents.git 3rdPartyComponents
+        GIT_SSH_COMMAND='ssh -i $SSH_PATH -o IdentitiesOnly=yes' git clone git@ssh.bitbucket.org:donges/3rdpartycomponents.git 3rdPartyComponents
     fi
   fi
 }
