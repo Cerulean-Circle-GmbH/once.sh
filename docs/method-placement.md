@@ -223,10 +223,11 @@ of the diff.
 All three are boundary bugs, not logic bugs.
 
 1. **A rename broke a cross-script call silently.** `user.init` →
-   `user.ssh.init` (`d760f433`). Three sites still said `user init`:
-   `ossh:1774` (fixed), `ossh:1470` (`ossh.install.continue.local`), and
-   `user:1161` (`user.oosh.install`, inside the `bash -c` string it runs as the
-   target user). The dispatcher fell through to `/usr/sbin/init`
+   `user.ssh.init` (`d760f433`). Three sites kept the old name:
+   `ossh:1774` (`ossh folder.fix`), `ossh:1470`
+   (`ossh.install.continue.local`), and `user:1161` (`user.oosh.install`,
+   inside the `bash -c` string it runs as the target user) — all three now
+   call `user ssh.init`. The dispatcher fell through to `/usr/sbin/init`
    (`source: /usr/sbin/init: cannot execute binary file`) and returned **0**, so
    `|| warn.log` never fired and no WODA blocks were written. Caught by
    `T-FOLDER-FIX-WRITES-WODA` (`test/test.ossh`).
@@ -238,10 +239,10 @@ All three are boundary bugs, not logic bugs.
    `ids/ssh.*`; `folder.fix.check` walks every dir. `folder.fix` said
    "canonical" while the check found six 775 dirs. Fixed in `osshLayout:121`.
 
-The same class of bug is still present at `ossh:1470` and `user:1161` (both
-`user init`). The `user:1161` one is the worst: it is inside a double-quoted
-`bash -c` string, so it is invisible to a plain "command not found" search in
-the caller's shell and fails only on the target user's provisioning path.
+The sweep `T-USER-SSH-INIT-NO-STALE-CALL` (`test/test.ossh`) is the guard:
+it scans `user`, `ossh`, `init/once`, `config` and `oo` for the old name,
+ignores comments and the dated history note, and must stay green. `user:1161`
+is why it has to see inside quoted `bash -c` strings, not just command lines.
 
 ## 6. Decision rule for any new method
 
