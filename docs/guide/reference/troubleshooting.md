@@ -18,6 +18,7 @@ is changed.
 | `dubious ownership` from git | `ogit layout.status` | `ogit safeDirectory.ensure` (only folders you own) |
 | branch folders have different shapes | `ogit layout.status` | read [oo.md](../../oo.md) § clone layout |
 | a test fails | `test.suite run <test> 1` | re-run at level 5; fix the first failure |
+| many tests fail with `rc 127` or empty values | `env | grep '^OOSH_DIR='` | `export OOSH_DIR="$HOME/oosh"`, re-run |
 | promotion refuses | `promote status` | fix the state number it names, re-run |
 | container missing or stuck | `odocker container.list.all` | `container.stop` / `remove`; reset only scratch |
 | agent stuck | `hiveMind list` | `hiveMind unblock <name>`; `agent.handoff <name>` |

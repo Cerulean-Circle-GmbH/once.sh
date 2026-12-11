@@ -14,6 +14,7 @@ Docker image is usable or broken.
 
 ```bash
 command -v oo
+env | grep '^OOSH_DIR=' || echo "OOSH_DIR NOT exported"
 oo mode
 oo user.check
 config validate user
@@ -26,16 +27,35 @@ test.suite run c2 1
 | Check | Healthy | Broken |
 |---|---|---|
 | `command -v oo` | a path under `~/oosh` | no output → shell hook or PATH |
+| `env` `OOSH_DIR` | prints `OOSH_DIR=/home/you/oosh` | `OOSH_DIR NOT exported` → children cannot source oosh |
 | `oo mode` | `Mode:`, `Path:`, `Base:`, branch line | error, empty mode, or a path that does not exist |
 | `oo user.check` | last line starts with `OK:` | `FAIL:` or a missing variable/symlink report |
 | `config validate user` | no output, exit 0 | a report naming a logic line in `user.env` |
 | `ogit layout.status` | one line per folder, all the same shape | exit 1, or mixed `clone`/`worktree` |
 | `test.suite run c2 1` | summary with `Failed: 0` | failures or a runner error |
 
-If all six pass, the installation is healthy. A later refusal is a prerequisite or a specific tool,
+If all seven pass, the installation is healthy. A later refusal is a prerequisite or a specific tool,
 not a broken install. `Test Cases: 0` in the summary is normal for tests that assert directly; the
 verdict is the `Failed` count and the exit code. See
 [testing](../tools/testing.md#reading-the-summary).
+
+### When many tests fail with `rc 127` or empty values
+
+A suite run full of `rc 127`, empty host names, or "command not found" deep inside a test is usually
+one environment problem: `OOSH_DIR` is set in the current shell but not **exported**, so every child
+`bash -c` inherits an empty `OOSH_DIR` and runs `source /this`.
+
+**What this does:** export the anchor for this shell and re-run one test. Read-only with respect to
+files; it only fixes the environment the child processes see.
+
+```bash
+export OOSH_DIR="$HOME/oosh"
+test.suite run config 1
+```
+
+**What you should see:** the same failures disappear; the summary reports `Failed: 0`. To make it
+permanent, start a login shell or source `~/config/oosh.env` in the shell that runs the tests, and
+check that your `.bashrc` loads the oosh environment.
 
 ## Check one tool
 
