@@ -1,5 +1,8 @@
 # Troubleshooting
 
+Start with [Is it broken?](health-check.md) — six read-only checks separate a broken install from a
+missing prerequisite.
+
 Start read-only. `oo user.check` and the command's own banner answer most problems before anything
 is changed.
 

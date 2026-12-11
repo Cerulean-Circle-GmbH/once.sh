@@ -29,6 +29,7 @@ The tool chapters are short and link to the full reference docs:
 Reference:
 
 - [Finding any method](reference/method-discovery.md)
+- [Is it broken?](reference/health-check.md) — install, tool and Docker image checks
 - [Safety: what changes and what is safe](reference/safety.md)
 - [Troubleshooting](reference/troubleshooting.md)
 - [Glossary](appendix-glossary.md)

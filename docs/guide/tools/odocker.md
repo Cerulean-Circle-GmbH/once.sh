@@ -104,7 +104,8 @@ The arguments are image, port/offset, withDocker, then the name.
 ## Common mistakes
 
 - The image has no `bash`: `container.run` fails; pick an image with bash or use
-  `container.exec` with another shell.
+  `container.exec` with another shell. See [Is it broken?](../reference/health-check.md) for the
+  image checks.
 - `permission denied /var/run/docker.sock`: your user is not in the Docker group; see
   [odocker.md](../../odocker.md) § Docker Socket Permission Denied.
 - Reusing a fixture name: `container.remove` deletes *that* container. Choose `guide-*` names.
