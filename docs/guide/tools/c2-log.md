@@ -10,7 +10,7 @@ script do?" and the log system answers "how much should it print?".
 **What this does:** print every public method of a script, one per line. Read-only.
 
 ```bash
-c2 function.completion otmux
+c2 otmux
 ```
 
 **What you should see:** an alphabetical list of method names (`attach`, `attach.readonly`,
@@ -21,7 +21,7 @@ c2 function.completion otmux
 **What this does:** list only methods whose name starts with a word. Read-only.
 
 ```bash
-c2 function.completion otmux config
+c2 otmux config
 ```
 
 **What you should see:** the filtered family, one method per line:
@@ -40,7 +40,7 @@ config.show
 **What this does:** pass the full path when you are not in the oosh checkout. Read-only.
 
 ```bash
-c2 function.completion "$OOSH_DIR/otmux"
+c2 "$OOSH_DIR/otmux"
 ```
 
 **What you should see:** the same method list.
@@ -84,7 +84,7 @@ description. `c2` and the generated help tables are built from this line.
 
 ## Rules of thumb
 
-- Use `c2 function.completion` as the source of truth; docs can lag a branch.
+- Use `c2` as the source of truth; docs can lag a branch.
 - Keep daily commands at level 3; drop to 1 for scripts and CI.
 - Raise to 5 only for the failing command, not the whole session.
 - Never filter oosh test output with `head`/`tail`; use the test runner's log level instead.

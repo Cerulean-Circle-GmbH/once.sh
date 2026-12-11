@@ -10,7 +10,7 @@ writing oosh scripts.
 |---|---|
 | **New to oosh** | [Install](00-install.md) → [Your first hour](01-first-hour.md) → [Daily workflows](02-daily-workflows.md) |
 | **Using it daily** | [Daily workflows](02-daily-workflows.md) → the tool chapter you need |
-| **Looking for a command** | [Finding any method](reference/method-discovery.md) → the tool chapter → `c2 function.completion` |
+| **Looking for a command** | [Finding any method](reference/method-discovery.md) → the tool chapter → `c2` |
 
 The tool chapters are short and link to the full reference docs:
 
@@ -75,4 +75,4 @@ and never run `promote` or `oo stage` unless you intend to change a branch. The 
 
 Start with `oo user.check` and the [Troubleshooting](reference/troubleshooting.md) map. For any
 script, run it with no arguments to see its banner, or read its method list with
-`c2 function.completion <script>`.
+`c2 <script>`.

@@ -9,7 +9,7 @@ spaces (`otmux send enter`).
 1. **Completion** — the list from your branch, always current:
 
    ```bash
-   c2 function.completion otmux
+   c2 otmux
    ```
 
    **What this does:** print every public method of `otmux`. Read-only.
@@ -46,7 +46,7 @@ oo.mode() # <?branch> # switch oosh to a branch folder under the base, or show c
 ## Search a list without reading it
 
 ```bash
-c2 function.completion odocker | grep container
+c2 odocker | grep container
 ```
 
 **What this does:** filter the method list to names containing `container`. Read-only.

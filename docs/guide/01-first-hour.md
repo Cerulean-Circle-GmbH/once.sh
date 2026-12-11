@@ -15,8 +15,8 @@ shown as `otmux.send.enter` is called as `otmux send enter`.
 `config` family. Read-only.
 
 ```bash
-c2 function.completion otmux | head -12
-c2 function.completion otmux config
+c2 otmux | head -12
+c2 otmux config
 ```
 
 **What you should see:** an alphabetical list starting with `attach`, then the filtered family:
@@ -40,7 +40,7 @@ config.show
 **What this does:** show the `oo` methods in the `mode` family. Read-only.
 
 ```bash
-c2 function.completion oo mode
+c2 oo mode
 ```
 
 **What you should see:** `mode`, `mode.align`, `mode.base.get`, `mode.base.set`, `mode.list`,
