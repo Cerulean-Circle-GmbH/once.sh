@@ -32,6 +32,21 @@ test.suite run c2 1
 **What you should see:** `PASS`/`FAIL` lines and a summary with test-case, assertion and failure
 counts. Exit code 0 means every assertion passed.
 
+### Reading the summary
+
+| Field | Meaning |
+|---|---|
+| **Test Cases** | how many `test.case` blocks ran; `0` is normal for a test that asserts directly |
+| **Assertions** | how many `expect.pass` / `expect.fail` checks ran |
+| **Passed / Failed** | assertion counts; the suite exits non-zero when **Failed** is not 0 |
+
+`Test Cases: 0` with a non-zero `Assertions` count does **not** mean nothing ran. Some tests (the
+guide's own drift check, for example) call `expect` directly without wrapping each check in
+`test.case`. The verdict is the **Failed** count and the exit code.
+
+When a test fails: read the first `✗ FAIL` line, re-run that one test at level 5
+(`test.suite run <test> 5`) for detail, and fix the first failure before looking at later ones.
+
 #### Step 3 — run the whole core suite
 
 **What this does:** run every test in the core category. This is the pre-promotion gate and can take

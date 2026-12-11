@@ -30,10 +30,12 @@ test.suite run c2 1
 | `oo user.check` | last line starts with `OK:` | `FAIL:` or a missing variable/symlink report |
 | `config validate user` | no output, exit 0 | a report naming a logic line in `user.env` |
 | `ogit layout.status` | one line per folder, all the same shape | exit 1, or mixed `clone`/`worktree` |
-| `test.suite run c2 1` | summary with 0 failures | failures or a runner error |
+| `test.suite run c2 1` | summary with `Failed: 0` | failures or a runner error |
 
 If all six pass, the installation is healthy. A later refusal is a prerequisite or a specific tool,
-not a broken install.
+not a broken install. `Test Cases: 0` in the summary is normal for tests that assert directly; the
+verdict is the `Failed` count and the exit code. See
+[testing](../tools/testing.md#reading-the-summary).
 
 ## Check one tool
 
