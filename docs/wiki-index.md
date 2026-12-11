@@ -12,6 +12,7 @@ Welcome to the documentation wiki for the oosh / once.sh project. This wiki prov
 - See the [README.md](../README.md) for fast install instructions and supported environments.
 - Explore the [Outline](outline.md) for a map of the project and its components.
 - Read [First Principles](first-principles.md) to understand the core ideas and design philosophy.
+- Read the [OOSH User Guide](guide/README.md) for a task-oriented walkthrough of the tools.
 
 ## Next Steps
 - Detailed module and script documentation (coming soon)
