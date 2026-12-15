@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+TEST_CATEGORY=legacy
 #clear
 #export PS4='\e[90m+${LINENO} in ${#BASH_SOURCE[@]}>${FUNCNAME[0]}:${BASH_SOURCE[@]##*/} \e[0m'
 #set -x

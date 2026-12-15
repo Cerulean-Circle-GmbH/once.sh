@@ -574,7 +574,7 @@ An **empty verb** means the name carries **no action at all** — the chain neve
 | `hiveMind.monitor` | `switch` |  | `# <paneTarget> # auto-switch tronMonitor to the team containing this pane` | `private.hiveMind.monitor.switch` |  |
 | `hiveMind.pane` | `count` |  | `# <target> # count panes in a window or session` | `private.hiveMind.pane.count` ✅ | `private.hiveMind.pane.count` ✅ |
 |  | `identify` |  |  | `private.hiveMind.pane.identify` | `private.hiveMind.pane.identify` |
-|  | `pushRoleEnv` |  | `# <pane> <newRole> # Bug #3 — push HIVEMIND_ROLE update to pane shell` | `private.hiveMind.pane.pushRoleEnv` |  |
+|  | `pushRoleEnv` |  | `# <pane> <newRole> # no-op: PO ruling — registry changes never type HIVEMIND_ROLE into a pane (move/swap/rename leave the shell untouched)` | `private.hiveMind.pane.pushRoleEnv` |  |
 | `hiveMind.pane.activity` |  |  |  | `private.hiveMind.pane.activity` | `private.hiveMind.pane.activity` |
 | `hiveMind.pane.for.agent` |  |  |  | `private.hiveMind.pane.for.agent` ✅ | `private.hiveMind.pane.for.agent` ✅ |
 | `hiveMind.pane.kind` |  |  | `# <paneTarget> # classify pane: claude \| shell \| monitor \| unknown` | `private.hiveMind.pane.kind` |  |
