@@ -511,7 +511,7 @@ for every user (see [config.md § The anchor rule](config.md#the-anchor-rule)).
 # ~/config/user.env  — portable data + POSIX `.` source chain
 export CONFIG_PATH="$HOME/config"
 export CONFIG_FILE="user.env"
-export CONFIG="$HOME/config/user.env"
+export CONFIG="$CONFIG_PATH/$CONFIG_FILE"
 export BASH_FILE="/usr/local/bin/bash"
 
 . $CONFIG_PATH/oosh.env

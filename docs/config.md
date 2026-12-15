@@ -416,7 +416,7 @@ Without parameters, it writes the whole config the MacStudio way (`test/mcdonges
 # ~/config/user.env
 export CONFIG_PATH="$HOME/config"
 export CONFIG_FILE="user.env"
-export CONFIG="$HOME/config/user.env"
+export CONFIG="$CONFIG_PATH/$CONFIG_FILE"
 export BASH_FILE="/usr/bin/bash"
 . $CONFIG_PATH/oosh.env
 . $CONFIG_PATH/log.env
