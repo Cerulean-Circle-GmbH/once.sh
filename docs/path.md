@@ -27,7 +27,7 @@ An **empty verb** means the name carries **no action at all** — the chain neve
 |  | `put` |  | `# <dir> # prepends dir to PATH for THIS SESSION (alias for prepend); requires 'source path' #` | `path.put` | `path.put` |
 |  | `remove` |  | `# <dir> # removes every exact occurrence of dir from PATH for THIS SESSION; requires 'source path'` | `path.remove` | `path.remove` |
 |  | `rm` |  | `# <dir> # removes dir from PATH for THIS SESSION (alias for remove); requires 'source path' #` | `path.rm` | `path.rm` |
-|  | `save` |  | `# # saves the PATH of this shell for every new login shell of this user (~/.config/oosh/user.session.env), then lists it #` | `path.save` | `path.save` |
+|  | `save` |  | `# # saves the PATH of this shell to ~/paths for every new login shell of this user, then lists it #` | `path.save` | `path.save` |
 |  | `show` | `once.path` | `# # displays the PATH from ONCE config file ~/.once` | `path.show.once.path` |  |
 |  |  | `oosh.path` | `# # displays the PATH from OOSH config file` | `path.show.oosh.path` |  |
 |  | `sync` |  | `# # syncs PATH between OOSH and ONCE configurations` | `path.sync` |  |

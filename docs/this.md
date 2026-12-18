@@ -41,7 +41,7 @@ An **empty verb** means the name carries **no action at all** — the chain neve
 | `this.functionExists` |  |  |  | `this.functionExists` | `this.functionExists` |
 | `this.methodNotFound` |  |  | `# <method> <caller> # reports unknown method with suggestions` |  | `this.methodNotFound` |
 | `this.oosh.dir` | `validate` |  | `# <?treeRoot:$OOSH_DIR> # verify every OOSH_DIR assignment in the tree is the constant ~/oosh; rc 1 + report on any violation` |  | `this.oosh.dir.validate` |
-| `this.path` | `add` |  | `# <dir> # prepends dir to the PATH of this process, de-duping by whole segment; the login PATH itself is data in the per-user ~/.config/oosh/user.session.env` | `this.path.add` | `this.path.add` |
+| `this.path` | `add` |  | `# <dir> # prepends dir to the PATH of this process, de-duping by whole segment; the login PATH itself is data in the shared ~/config/user.env` | `this.path.add` | `this.path.add` |
 | `this.scope` |  |  | `# # logs the current scope of the script...so varuables and functions. does only work on macos!` | `this.scope` | `this.scope` |
 | `this.scope.full` |  |  |  | `this.scope.full` ✅ | `this.scope.full` ✅ |
 | **=== private ===** | | | | | |

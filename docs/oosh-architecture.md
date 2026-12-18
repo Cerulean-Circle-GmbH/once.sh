@@ -290,10 +290,9 @@ command**, from any entry — an empty shell (`env -i sh`) included:
   install, `oo update`, `oo user.fix`) recovers `HOME` from the OS identity and
   starts the caller's own `~/oosh/this`. `this <method>` runs the method and
   returns; plain `this` enters an interactive oosh bash and writes only the
-  user's own `user.session.env`.
+  user's own `oosh.session.env`.
 - **`this`** itself derives `HOME` when it is missing, then reads
-  `~/config/user.env`: the shared anchors and chains, and last the user's own
-  `~/.config/oosh/user.session.env` with their real PATH — see
+  `~/config/user.env`: the shared anchors, the saved PATH line and chains — see
   [config.md § The PATH line](config.md#the-path-line). A script invoked
   directly starts the same way, via `source this`:
 
@@ -308,7 +307,8 @@ command**, from any entry — an empty shell (`env -i sh`) included:
    │       ├─ . oosh.env          # OOSH configuration
    │       ├─ . log.env           # Log configuration
    │       │   └─ . log.session.env   # per-user LOG_NAME/DEVICE/LIVE
-   │       └─ . user.session.env  # per-user real PATH + OOSH_MODE (last)
+   │       └─ . oosh.env          # OOSH configuration
+   │           └─ . oosh.session.env  # per-user OOSH_MODE (last)
    │   (PATH is one data line there; this de-duplicates it)
    │
    └─ Defines: this.start, this.call, this.load, this.functionExists
@@ -470,7 +470,7 @@ this.call() {
 | `this` | Core runtime, `this.start()` dispatches commands to methods |
 | `oo` | Framework lifecycle, `oo new`, `oo update`, `oo release` |
 | `config` | Configuration persistence to `~/config/user.env` |
-| `path` | PATH reporting and session-local edits (`path list`, `path env`, `path append`/`prepend`/`remove`, aliases `add`/`push`/`put`/`rm`), the saved login PATH (`path save`, `path saved`, `path edit`, `path load` — a front for `config session.save` and `~/.config/oosh/user.session.env`) and `path validate`, the PATH-writer sweep |
+| `path` | PATH reporting and session-local edits (`path list`, `path env`, `path append`/`prepend`/`remove`, aliases `add`/`push`/`put`/`rm`), the saved login PATH (`path save`, `path saved`, `path edit`, `path load` — `~/paths` plus the shared `user.env` PATH line) and `path validate`, the PATH-writer sweep |
 | `log` | Logging with levels 1-7 (`console.log`, `info.log`, `error.log`) |
 | `debug` | Step debugger, stack traces, trap handlers |
 | `line` | Pipe-friendly text processing (`line.split`, `line.join`, `line.filter`) |
@@ -512,11 +512,11 @@ for every user (see [config.md § The anchor rule](config.md#the-anchor-rule)).
 export CONFIG_PATH="$HOME/config"
 export CONFIG_FILE="user.env"
 export CONFIG="$CONFIG_PATH/$CONFIG_FILE"
+export PATH="$HOME/oosh:$HOME/oosh/ng:/usr/bin:/bin:$PATH"
 export BASH_FILE="/usr/local/bin/bash"
 
 . $CONFIG_PATH/oosh.env
 . $CONFIG_PATH/log.env
-. $HOME/.config/oosh/user.session.env   # per-user: the real absolute PATH
 ```
 
 `oosh.env` ends the same way, with `. $HOME/.config/oosh/oosh.session.env`

@@ -40,7 +40,6 @@ The config system supports:
 | `~/config/log.env` | Logging configuration (shared: `LOG_LEVEL`, `LOG_LEVEL_RESET`) |
 | `~/config/<name>.env` | Custom named configs |
 | `$HOME/.config/oosh/log.session.env` | **Per-user** log identity/session (`LOG_NAME`, `LOG_LIVE`, and `LOG_DEVICE` only when it is a file chosen with `log device <file>` — saved by that command, kept by every new terminal, removed by `log device <terminal>`; a terminal is never saved. An interactive terminal always logs to itself; the saved file is for processes without a terminal. A saved `LOG_LIVE` is not taken by the next shell — see [log.md](log.md)) |
-| `$HOME/.config/oosh/user.session.env` | **Per-user** half of `user.env`: the user's real `PATH` (no `$` at all) (`config session.save`) |
 | `$HOME/.config/oosh/oosh.session.env` | **Per-user** half of `oosh.env`: `OOSH_MODE`, the branch the user's own `~/oosh` points at (`config session.save`) |
 
 > **Tests must never write the shared tier.** It is site-wide: a test that reaches `config save`
@@ -71,26 +70,24 @@ not just recorded. `config save log` and `oo user.init` create the session file 
 so the chain line needs no guard and a first-ever shell has no missing-source error. See
 [Log System Documentation](log.md) for the per-user log vars.
 
-**`user.env` forks the same way** (boss, 2026-10-02). The shared `user.env` keeps
-what is the same for everyone — the `CONFIG_*` anchors and `BASH_FILE`, in their
-`$HOME` form — and its **last** line is `. $HOME/.config/oosh/user.session.env`.
-That per-user file holds what belongs to one user only: their **real `PATH`**,
-written out in full (no `$HOME`, no `:$PATH` — the file is theirs alone).
-Coming last, the personal values win. **`oosh.env` forks the same way:** its last
+**`user.env` keeps the shared PATH line.** The shared `user.env` holds the
+`CONFIG_*` anchors, the saved `PATH` line and `BASH_FILE`, in their `$HOME` form
+— main-style PATH. **`oosh.env` forks like `log.env`:** its last
 line is `. $HOME/.config/oosh/oosh.session.env`, which holds `OOSH_MODE` — the
 branch **their** `~/oosh` points at — so `config list oosh` shows it nested, as
-`config list log` shows `log.session`. One family, one personal file:
+`config list log` shows `log.session`:
 
 | Shared (`~/config`) | last line chains | Personal (`~/.config/oosh`) |
 |---|---|---|
-| `user.env` | `. $HOME/.config/oosh/user.session.env` | `PATH` |
 | `oosh.env` | `. $HOME/.config/oosh/oosh.session.env` | `OOSH_MODE` |
-| `log.env` | `. $HOME/.config/oosh/log.session.env` | `LOG_NAME`, `LOG_LIVE`, `LOG_DEVICE` (only a file chosen with `log device <file>`, kept until `log device <terminal>`) | `config session.save` writes it; `config save` writes the saving
-user's; `oo user.init` and the install create it for every user, filled in
-their own hop (`private.config.session.file.ensure`). The ensure creates and
-**first**-fills only — an empty `user.session.env` or a missing `oosh.session.env`;
-an empty `oosh.session.env` is legal (no branch derivable) and is left alone. One
-`config save` writes each session file once (T-CONFIG-SESSION-WRITES-ONCE).
+| `log.env` | `. $HOME/.config/oosh/log.session.env` | `LOG_NAME`, `LOG_LIVE`, `LOG_DEVICE` (only a file chosen with `log device <file>`, kept until `log device <terminal>`) |
+
+`config session.save` writes `oosh.session.env`; `config save` writes the saving
+user's; `oo user.init` and the install create the session files for every user,
+filled in their own hop (`private.config.session.file.ensure`). The ensure
+creates and **first**-fills only — a missing `oosh.session.env`; an empty
+`oosh.session.env` is legal (no branch derivable) and is left alone. One
+`config save` writes the session file once (T-CONFIG-SESSION-WRITES-ONCE).
 
 ## Environment Variables
 
@@ -187,44 +184,47 @@ A container started by odocker without a name gets Docker's own random name as i
 
 ## The PATH line
 
-**No file in the tree builds `PATH`.** A shell's PATH comes from the user's
-own `~/.config/oosh/user.session.env`, chained as the shared `user.env`'s last
-line, where `config session.save` writes it as one line of data — a snapshot of
-the saving shell's PATH, as on the MacStudio, written as the **real path**
-(`private.config.path.line.absolute.get`, T-CONFIG-USER-SESSION-PATH-ABSOLUTE):
-`~/oosh` and `~/oosh/ng` first, a bash outside `/bin` and `/usr/bin` (brew) next,
-trailing slashes dropped, no empty, `.`, relative or transient (`/tmp`,
-`.vscode-server`) segment, each segment once — and, because a polluted shell must
-not be frozen into the user's PATH, no segment holding `$ " \` or a backtick, no
-active `VIRTUAL_ENV` / `CONDA_PREFIX`, no directory that does not exist
-(T-CONFIG-USER-SESSION-PATH-FILTERED). No `$` at all, no `:$PATH`:
+**No file in the tree builds `PATH`.** A shell's PATH comes from the shared
+`~/config/user.env`, where `config save` writes it as one line of data
+(`private.config.path.line.get`): `~/oosh` and `~/oosh/ng` first, a bash outside
+`/bin` and `/usr/bin` (brew) next, trailing slashes dropped, no empty, `.`,
+relative or transient (`/tmp`, `.vscode-server`) segment, each segment once —
+and, because a polluted shell must not be frozen into the shared PATH, no
+segment holding `$ " \` or a backtick, no active `VIRTUAL_ENV` /
+`CONDA_PREFIX`, no directory that does not exist. Every segment under the
+saving user's home is written `$HOME/…` and `:$PATH` closes the line so what the
+system adds after the save still reaches every user:
 
 ```sh
-export PATH="/home/me/oosh:/home/me/oosh/ng:/opt/homebrew/bin:/home/me/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/oosh:$HOME/oosh/ng:$HOME/.local/bin:/usr/bin:/bin:$PATH"
 ```
 
-The PATH is frozen per user until the next save: a directory the system adds
-later reaches the shell after `config session.save` (starting `this` or `log` saves
-too — before it puts the session-only `~/oosh/init` and `~/oosh/external` on PATH,
-which a login PATH never carries; T-THIS-START-SESSION-PATH). The filter drops
-both whoever saves, so an as-user hop from a process that has them — the install
-run's `user oosh.install developking` — cannot freeze them into the target's file
-either (T-CONFIG-USER-SESSION-PATH-NO-SESSION-DIRS, T-THIS-AS-USER-PREAMBLE-SESSION-PATH).
+The filter drops the session-only `~/oosh/init` and `~/oosh/external` whoever
+saves, so an as-user hop from a process that has them — the install run's
+`user oosh.install developking` — cannot freeze them into the shared file
+(T-CONFIG-USER-SESSION-PATH-NO-SESSION-DIRS, T-THIS-AS-USER-PREAMBLE-SESSION-PATH).
 `.bashrc`, `source this` and the remote prelude (`ossh.remote.prelude.get`) all
 read it. It cannot guard itself, so `this` drops repeated segments on every
 `source this` (`private.this.path.dedup`, T-THIS-PATH-NO-GROWTH).
 
-**`path save` is the user front for that file.** `path save` runs `config session.save` for this shell's PATH (so the same segment filter applies) and lists the result; `path saved` lists what a new login gets; `path edit` opens the saved list, one directory per line, in `$EDITOR` and saves it through the same filter. `path load` sets the PATH of the calling shell from the saved file — only when `path` is sourced and by its dotted name (`source path; path.load` — `path load` would run the script again, as a child); as a command it changes nothing and says so. `path load <file>` reads an old `~/paths` (one directory per line, from `test/mcdonges.latest`): `source path; path.load ~/paths; path save` migrates it once. `path add` and `push` are aliases of `append`, `put` of `prepend`, `rm` of `remove` and stay session-only; follow them with `path save` to keep the change. In an interactive shell, `bashrcTemplate` defines a small `path` function that routes those verbs to the sourced methods, so `path add /dir` changes the current shell's PATH; executed directly (`./path add /dir`, or outside the interactive wrapper) a child cannot alter its parent shell, changes nothing and prints the `source path; path.add /dir` hint. Covered by `test.path` T-PATH-SAVE-*, T-PATH-SAVED-LISTS, T-PATH-LOAD-*, T-PATH-ADD-COMMAND-NOOP, T-PATH-ADD-BASHRC-INTERACTIVE and T-PATH-EDIT-*.
-
-**Limitation.** `config session.save` also runs on `oo mode`, on `config save` and on the first `this` or `log` of an empty shell, and each writes the PATH of *its own* shell. A shell opened *before* a `path save` therefore writes its older PATH back over the save. Shells opened after the save carry it, so for them this is harmless; `path save` prints a line about it.
-
-Before a shared config is switched (*The switch and its gate*, below), the
-shared `user.env` still carries the old shared line written by
-`private.config.path.line.get` — every segment under the saver's home as
-`$HOME/…`, `:$PATH` last. The same segment rules apply, and a segment holding
-`$ " \` or a backtick is dropped there too — checked on the raw segment, before
-the `$HOME` rewrite adds its own `$` (T-CONFIG-PATH-LINE-NO-CODE): every user's
-shell executes that line.
+**`~/paths` and `path save`.** `path save` writes the current shell's PATH, one
+directory per line, to `~/paths` (filtered through the same segment rules) and
+updates the shared `user.env` PATH line via `config save`, so the next login
+gets it; `path saved` lists `~/paths`; `path edit` opens it in `$EDITOR` and
+saves through the same filter. `path load` sets the PATH of the calling shell
+from `~/paths` — only when `path` is sourced and by its dotted name (`source
+path; path.load` — `path load` would run the script again, as a child); as a
+command it changes nothing and says so. `path load <file>` reads another
+one-directory-per-line file. `path add` and `push` are aliases of `append`,
+`put` of `prepend`, `rm` of `remove` and stay session-only; follow them with
+`path save` to keep the change. In an interactive shell, `bashrcTemplate`
+defines a small `path` function that routes those verbs to the sourced methods,
+so `path add /dir` changes the current shell's PATH; executed directly
+(`./path add /dir`, or outside the interactive wrapper) a child cannot alter
+its parent shell, changes nothing and prints the `source path; path.add /dir`
+hint. Covered by `test.path` T-PATH-SAVE-*, T-PATH-SAVED-LISTS,
+T-PATH-LOAD-*, T-PATH-ADD-COMMAND-NOOP, T-PATH-ADD-BASHRC-INTERACTIVE and
+T-PATH-EDIT-*.
 
 **What oosh cannot reach.** A login file that changes PATH *after* it sourced
 `.bashrc` — an installer's `export PATH="$HOME/.local/bin:$PATH"` appended to
@@ -302,7 +302,7 @@ Canonical state (what `init/oosh` produces and what these methods enforce):
 | `<base>/shared/dev/` | `root:dev` (top level only — `Workspaces/` holds every user's clones) | `g+w`, SGID on the top level |
 | files in `sharedConfig/` | per-creator | group `dev`, `g+w` |
 | `oosh.env` | **pure data** — only `export OOSH_*="…"` lines; no self-anchor | written by `config save oosh OOSH`: **every** `OOSH_*` variable, a value under the saving user's home written `"$HOME/…"` (the config is shared). Only `OOSH_BRANCH` is left out — install input, not state. |
-| `user.env` | **pure data** — the `CONFIG_*` anchors, `BASH_FILE`, then `. $CONFIG_PATH/oosh.env` and `. $CONFIG_PATH/log.env`, last `. $HOME/.config/oosh/user.session.env` | written by `config save` — what `.bashrc` and `source this` start a shell from (the MacStudio model); see *Saving Configuration* below. |
+| `user.env` | **pure data** — the `CONFIG_*` anchors, the saved `PATH` line, `BASH_FILE`, then `. $CONFIG_PATH/oosh.env` and `. $CONFIG_PATH/log.env` | written by `config save` — what `.bashrc` and `source this` start a shell from (the MacStudio model); see *Saving Configuration* below. |
 
 The four `config init.*` repair methods plus `init.full` (which composes them)
 mirror install state 31 (the `config save` call, then the `root:dev` owner of
@@ -417,13 +417,10 @@ Without parameters, it writes the whole config the MacStudio way (`test/mcdonges
 export CONFIG_PATH="$HOME/config"
 export CONFIG_FILE="user.env"
 export CONFIG="$CONFIG_PATH/$CONFIG_FILE"
+export PATH="$HOME/oosh:$HOME/oosh/ng:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 export BASH_FILE="/usr/bin/bash"
 . $CONFIG_PATH/oosh.env
 . $CONFIG_PATH/log.env
-. $HOME/.config/oosh/user.session.env
-
-# ~/.config/oosh/user.session.env  (per user — config session.save)
-export PATH="/home/me/oosh:/home/me/oosh/ng:/home/me/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
 # ~/.config/oosh/oosh.session.env  (per user — config session.save; oosh.env chains it last)
 export OOSH_MODE="dev"
@@ -433,7 +430,7 @@ export OOSH_MODE="dev"
 - `config.save log LOG` → `log.env`: **every** `LOG_*` setting except the per-user session values (below), and as its **last** line `. $HOME/.config/oosh/log.session.env` — written by every save of `log.env`, exactly once, unguarded.
 - `log.env`'s last line spells `$HOME/.config/oosh` directly, so it needs nothing from `oosh.env`. A host's old line (`. $OOSH_USER_CONFIG_PATH/log.session.env`) is rewritten by `config save` and by `oo update` / `oo user.fix` (`private.config.log.chain.migrate`, T-CONFIG-LOG-CHAIN-MIGRATE).
 - `ODOCKER_WORKSPACES` is **not** in `user.env`: it lives in `odocker.env` (`odocker workspace.set`), which `user.env` chains. This departs from the MacStudio branch, where `config set` put it into `user.env`.
-- `user.env`'s **last** line is `. $HOME/.config/oosh/user.session.env`, exactly once, unguarded; `config save` writes the saving user's file there too (`config session.save`: the real PATH and `OOSH_MODE`). T-CONFIG-USER-SESSION-SPLIT.
+- `config save` writes the shared `user.env` PATH line (`private.config.path.line.get`); there is no `user.session.env` chain.
 - The PATH line is data (`# path-exception:` in the getters); `this` de-duplicates PATH when `user.env` is sourced again.
 - **Every other chain is kept.** A line `. $CONFIG_PATH/odocker.env`, or one `config add myapp` appended, is read before `user.env` is rewritten and added back after `oosh.env` and `log.env`, in its order, once — even when its file is missing. A legacy `source $CONFIG_PATH/x.env` line comes back as `. $CONFIG_PATH/x.env` (`private.config.chain.names.get`; T-CONFIG-CMD-SAVE-USER-KEEPS-CHAINS).
 
@@ -461,26 +458,23 @@ The list is the `case` in `private.config.variables.list` (`config`); `test/test
 
 ### The switch and its gate
 
-A shared config written before the fork switches **once**, and only when no user
-would be left without a file: the shared `user.env` chains `user.session.env`
-unguarded, and a plain `sh` ends on `.` of a missing file.
+`oosh.env` can fork its per-user half the same way `log.env` does: the shared
+`oosh.env` chains `~/.config/oosh/oosh.session.env` unguarded, and a plain `sh`
+ends on `.` of a missing file.
 
 - **The gate** (`private.config.session.chain.ready`): every **other** user linked
-  to the same `sharedConfig` has a **filled** `user.session.env`. A home the caller
-  cannot look into (0750 homes, a non-root caller) is not proven.
-- **`config save`** keeps a switched config switched (`private.config.session.split.is`)
-  and switches an old one only through the gate. While it is closed it writes the
-  old shared layout — the shared PATH line, `OOSH_MODE` in `oosh.env` — and the
-  saver's own file (T-CONFIG-USER-SESSION-SAVE-GATED).
+  to the same `sharedConfig` has an `oosh.session.env`. A home the caller cannot
+  look into (0750 homes, a non-root caller) is not proven.
+- **`config save`** keeps a switched `oosh.env` switched
+  (`private.config.oosh.session.split.is`) and switches an old one only through
+  the gate. While it is closed it keeps `OOSH_MODE` in the shared `oosh.env`.
 - **`sudo oo update`** (or `oo user.fix` as root) is how a multi-user host
-  switches: `oo user.init` gives every linked user their files, each in their
-  own hop (`private.oo.session.files.ensure.all`), then
-  `private.config.user.session.migrate` switches the shared files in place —
-  owner, group and mode kept, idempotent (T-CONFIG-USER-SESSION-MIGRATE) —
-  and `private.config.oosh.session.migrate` gives `oosh.env` its chain to
-  `oosh.session.env` the same way, through its own gate (every linked user has
-  an `oosh.session.env`), then takes the transition copy of `OOSH_MODE` out of
-  the users' `user.session.env` (T-CONFIG-OOSH-SESSION-MIGRATE).
+  switches: `oo user.init` gives every linked user their `oosh.session.env` /
+  `log.session.env`, each in their own hop
+  (`private.oo.session.files.ensure.all`), then
+  `private.config.oosh.session.migrate` gives `oosh.env` its chain to
+  `oosh.session.env`, through its own gate, in place (owner, group and mode
+  kept, idempotent; T-CONFIG-OOSH-SESSION-MIGRATE).
 
 ### Required variables
 
@@ -868,7 +862,7 @@ An **empty verb** means the name carries **no action at all** — the chain neve
 | `config.info` | `log` |  | `# # logs the config when on LOG_LEVEL info or higher` | `config.info.log` ✅ | `config.info.log` ✅ |
 | `config.init` | `check` |  | `# <username:$USER> # diagnostics: report symlink state, dev-group health (no fixes)` |  | `oo.user.check` |
 | `config.location` |  |  | `# <configfile> # sets the default config location to <configfile> if it exists` | `config.location` | `config.location` |
-| `config.session` | `save` |  | `#  # write the own session files of this user under ~/.config/oosh: the real absolute PATH into user.session.env, OOSH_MODE into oosh.session.env; refuses a HOME the caller does not own #` |  | `config.session.save` |
+| `config.session` | `save` |  | `#  # write the own oosh.session.env of this user under ~/.config/oosh (OOSH_MODE); refuses a HOME the caller does not own #` |  | `config.session.save` |
 | `config.ssh.host` | `set` |  | `# <sshConfigName> # configures the PROMPT and the name of this host for ssh config` | `config.ssh.host.set` ✅ | `config.ssh.host.set` ✅ |
 | `config.string` | `quote` |  | `# <string> # quote the string to be used as a command line argument` | `config.string.quote` ✅ | `config.string.quote` ✅ |
 | **=== private ===** | | | | | |
@@ -890,22 +884,19 @@ An **empty verb** means the name carries **no action at all** — the chain neve
 |  | `refresh` |  | `#  # correct the saved computer name (OOSH_SSH_CONFIG_HOST in oosh.env) when it was guessed and is wrong now — empty, a container ID, the raw host name, another container's name (a cloned image); a name chosen with config ssh.host.set is kept #` |  | `private.config.host.name.refresh` |
 | `config.linked.homes` | `get` |  | `# <sharedConfig> # echo "<home> <owner>" for every home whose ~/config links to <sharedConfig>, one per line; rc 1 when <sharedConfig> cannot be resolved or a home cannot be looked into #` |  | `private.config.linked.homes.get` |
 | `config.log.chain` | `migrate` |  | `# <?configPath:$CONFIG_PATH> # rewrite log.env's old session chain line to . $HOME/.config/oosh/log.session.env, in place; idempotent, silent #` |  | `private.config.log.chain.migrate` |
-| `config.oosh.session` | `migrate` |  | `# <?configPath:$CONFIG_PATH> # chain the per-user oosh.session.env as the last line of the shared oosh.env, in place, OOSH_MODE out of it; only when every linked user has one; then OOSH_MODE leaves the user.session.env files the caller may write; idempotent, silent #` |  | `private.config.oosh.session.migrate` |
+| `config.oosh.session` | `migrate` |  | `# <?configPath:$CONFIG_PATH> # chain the per-user oosh.session.env as the last line of the shared oosh.env, in place, OOSH_MODE out of it; only when every linked user has one; idempotent, silent #` |  | `private.config.oosh.session.migrate` |
 | `config.oosh.session.file` | `get` |  | `# <?home:$HOME> # echo the path of the per-user oosh.session.env under <home> #` |  | `private.config.oosh.session.file.get` |
 | `config.oosh.session.split` | `is` |  | `# <?configPath:$CONFIG_PATH> # rc 0 when the shared oosh.env already chains the per-user oosh.session.env #` |  | `private.config.oosh.session.split.is` |
 | `config.path.line` | `get` |  | `#  # echo the PATH line of user.env: a snapshot of this shell's PATH made safe for a shared config — ~/oosh and ~/oosh/ng first, a bash outside /bin and /usr/bin next, every segment under $HOME written "$HOME/…", no empty, ".", relative or transient segment, each once, then :$PATH #` |  | `private.config.path.line.get` |
-| `config.path.line.absolute` | `get` |  | `#  # echo the PATH line of the per-user user.session.env: the PATH of this shell as real absolute directories, ~/oosh and ~/oosh/ng first, no $ at all and no :$PATH #` |  | `private.config.path.line.absolute.get` |
+| `config.path.line.absolute` | `get` |  | `#  # echo the PATH of this shell as real absolute directories: ~/oosh and ~/oosh/ng first, no $ at all and no :$PATH #` |  | `private.config.path.line.absolute.get` |
 | `config.path.segments` | `get` |  | `# <?form:home> # echo the PATH of this shell made safe for a saved PATH line, colon-joined — ~/oosh and ~/oosh/ng first, a bash outside /bin and /usr/bin next, no empty, dot, relative or transient segment, never the session-only ~/oosh/init or ~/oosh/external, no segment holding a dollar, double quote, backslash or backtick, each once; form home writes a segment under the home as $HOME/…, form absolute keeps real paths and also drops an active VIRTUAL_ENV or CONDA_PREFIX and a directory that is not searchable #` |  | `private.config.path.segments.get` |
 | `config.pm.command` | `get` |  | `# <packageManagerBinary> # the install command for a package-manager binary #` |  | `private.config.pm.command.get` |
-| `config.required.file.path` | `get` |  | `# <file> # echo where a row of the required table lives: user.session.env and oosh.session.env are the per-user files of this user, every other file is under CONFIG_PATH #` |  | `private.config.required.file.path.get` |
+| `config.required.file.path` | `get` |  | `# <file> # echo where a row of the required table lives: oosh.session.env is the per-user file of this user, every other file is under CONFIG_PATH #` |  | `private.config.required.file.path.get` |
 | `config.required.variables` | `get` |  | `# # the variables a config must carry for a branch version: "<variable> <file> <deriverFunction>", one per line` |  | `private.config.required.variables.get` |
 | `config.session.chain.ready` |  |  | `# <?configPath:$CONFIG_PATH> <?family:user> # rc 0 when every other user linked to this shared config has their <family>.session.env (user: filled), so the shared <family>.env may chain it; rc 1 when one has none or a home cannot be looked into #` |  | `private.config.session.chain.ready` |
-| `config.session.file` | `ensure` |  | `# <targetHome> # create log.session.env, user.session.env and oosh.session.env under <targetHome>/.config/oosh when missing, never overwrite them; the shared env files chain them unguarded, so every user must have all three #` |  | `private.config.session.file.ensure` |
-| `config.session.files` | `ensure` | `all` | `# <sharedConfig> <sharedOosh> # as root, give every user linked to <sharedConfig> who has no filled user.session.env their session files, each in their own hop #` |  | `private.oo.session.files.ensure.all` |
-| `config.session.split` | `is` |  | `# <?configPath:$CONFIG_PATH> # rc 0 when the shared user.env already chains the per-user user.session.env #` |  | `private.config.session.split.is` |
+| `config.session.file` | `ensure` |  | `# <targetHome> # create log.session.env and oosh.session.env under <targetHome>/.config/oosh when missing, never overwrite them; the shared env files chain them unguarded, so every user must have both #` |  | `private.config.session.file.ensure` |
+| `config.session.files` | `ensure` | `all` | `# <sharedConfig> <sharedOosh> # as root, give every user linked to <sharedConfig> missing per-user session files, each in their own hop #` |  | `private.oo.session.files.ensure.all` |
 | `config.string.upper` |  |  | `# <string> # echo string upper-cased, without the bash-4 parameter expansion operator #` |  | `private.config.string.upper` |
-| `config.user.session` | `migrate` |  | `# <?configPath:$CONFIG_PATH> # switch a shared config to the forked user.env in place: PATH out of user.env, OOSH_MODE out of oosh.env, the per-user user.session.env chained last; only when every linked user has one; idempotent, silent #` |  | `private.config.user.session.migrate` |
-| `config.user.session.file` | `get` |  | `# <?home:$HOME> # echo the path of the per-user user.session.env under <home> #` |  | `private.config.user.session.file.get` |
 | `config.variable` | `export` | `line` | `# <variableName> # echo ONE export line for a set scalar variable; rc 1 for unset, array, or a value that cannot be pure data (private.this.env.export.line.get: a control character, a command substitution or backtick, or ANSI-C quoting) #` |  | `private.config.variable.export.line` |
 | `config.variables` | `export` |  | `# <envPrefix> <?sessionSplit> # echo the complete body of an env file: one export line per persistable variable matching envPrefix; sessionSplit as in private.config.variables.list #` |  | `private.config.variables.export` |
 |  | `list` |  | `# <envPrefix> <?sessionSplit> # echo one variable NAME per line for every set, scalar, persistable variable matching envPrefix; sessionSplit yes or no is the layout a full save decided, empty reads it off user.env #` |  | `private.config.variables.list` |
