@@ -24,7 +24,8 @@ The tool chapters are short and link to the full reference docs:
 | [odocker](tools/odocker.md) | images, containers and workspaces |
 | [agents](tools/agents.md) | `claudeCode` and `hiveMind` |
 | [testing](tools/testing.md) | `test.suite`, `platform`, `promote` |
-| [c2 and log](tools/c2-log.md) | completion and log levels |
+| [state](tools/state.md) | state machines: inspect and advance multi-step workflows |
+| [completion and log](tools/c2-log.md) | completion and log levels |
 
 Reference:
 
