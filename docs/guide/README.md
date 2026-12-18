@@ -26,6 +26,18 @@ The tool chapters are short and link to the full reference docs:
 | [testing](tools/testing.md) | `test.suite`, `platform`, `promote` |
 | [state](tools/state.md) | state machines: inspect and advance multi-step workflows |
 | [path](tools/path.md) | list and edit PATH entries safely |
+| [user](tools/user.md) | accounts, groups, passwords and SSH identity |
+| [os and osx](tools/os.md) | OS detection, services and macOS helpers |
+| [disk](tools/disk.md) | disk inventory, space and size conversion |
+| [backup](tools/backup.md) | configured rsync backups and diffs |
+| [certificates](tools/certificates.md) | ONCE certificate scenarios |
+| [share and snet](tools/share.md) | Samba file sharing and network services |
+| [once](tools/once.md) | ONCE server deployment state machine |
+| [setup](tools/setup.md) | headless host provisioning (install state 50) |
+| [agentRoom](tools/agentRoom.md) | agent room backend and registry |
+| [scrumMaster](tools/scrumMaster.md) | PDCA workflow manager and team metrics |
+| [context](tools/context.md) | agent context file schema and lifecycle |
+| [internals](tools/internals.md) | script-authoring helpers: `this`, `line`, `loop`, `check`, `debug`, … |
 | [completion and log](tools/c2-log.md) | completion and log levels |
 
 Reference:
