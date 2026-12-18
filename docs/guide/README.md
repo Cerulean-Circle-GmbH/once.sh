@@ -25,6 +25,7 @@ The tool chapters are short and link to the full reference docs:
 | [agents](tools/agents.md) | `claudeCode` and `hiveMind` |
 | [testing](tools/testing.md) | `test.suite`, `platform`, `promote` |
 | [state](tools/state.md) | state machines: inspect and advance multi-step workflows |
+| [path](tools/path.md) | list and edit PATH entries safely |
 | [completion and log](tools/c2-log.md) | completion and log levels |
 
 Reference:

@@ -26,6 +26,7 @@
 | **platform test** | an install test inside a Docker container for one platform |
 | **promotion gate** | the checks a branch must pass before the next stage |
 | **state machine** | a numbered set of states and transitions in `$CONFIG_PATH/stateMachines/` |
+| **`~/paths`** | the user's saved PATH list, one directory per line, managed by `path` |
 | **core tests** | fixture-based tests that run on any machine |
 | **platform tests** | install tests on each supported platform |
 | **`RESULT` / `RETURN_VALUE`** | the last message and exit code a method leaves behind |
